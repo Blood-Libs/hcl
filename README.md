@@ -1,5 +1,9 @@
 # hcl
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/hcl@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure-Blood **HCL2** (HashiCorp Configuration Language — Terraform, OpenTofu, Vault, Nomad, Packer) lexer, parser, typed AST, expression & template evaluator, JSON converter, and canonical `terraform fmt`-style formatter.
 
 - **Pure & sandbox-safe:** `caps: []`, `0 unsafe`, zero external dependencies, HashDoS-resistant maps (`std.SecureMap`), and anti-DoS nesting depth bounds (`MAX_DEPTH = 128`).
@@ -121,6 +125,27 @@ resource "aws_instance" "web" {
 3. **Literal `replace()`:** To keep `caps: []` and zero external dependencies, the built-in `replace(s, sub, repl)` performs literal substring replacement rather than Terraform's `/regex/` syntax.
 4. **Numeric range:** Numbers are represented as `i64` and finite `f64` (integers outside `i64` promote to `f64`, matching `hcl-rs`), rather than arbitrary-precision decimals.
 5. **No Terraform graph/state engine:** `hcl` parses, evaluates, and formats HCL2 syntax; Terraform-specific resource dependency graphs, provider schemas, and remote state resolution are out of scope.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `martinohmann/hcl-rs` (`hcl-rs` 0.19.x) using identical fixtures, identical FNV-1a 64-bit output checksums (`7869690971240299855`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Parse and walk 40 realistic Terraform/HCL2 configuration documents (85 KiB: blocks, nested dynamic/lifecycle blocks, traversals, `for` comprehensions, templates, heredocs, expressions, and comments).
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.705 ms/call | 1.504 ms/call | **Blood 2.13× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1936 KiB | 2480 KiB | -22% |
+| **Native ELF binary** (stripped release) | 317.9 KiB | 643.6 KiB | -51% |
+| **Release build time** (cold) | 1.9s | 11.9s | 6.3× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.427 ms/call | 2.123 ms/call | **Blood 1.49× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 212.6 KiB / **80.5 KiB** | 338.1 KiB / 132.6 KiB | -39% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 135.3 KiB / **65.0 KiB** | 229.2 KiB / 108.7 KiB | -40% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0` (1.40s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Blood's single-pass lexer/Pratt parser is **2.13× faster natively** and **1.49× faster in WASM32** than `hcl-rs`, with 51% smaller ELF, 40% smaller `Oz` gzipped WASM (`65.0 KiB`), 22% lower RSS, and 6.3× faster cold build (`1.9s` vs `11.9s`).
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
