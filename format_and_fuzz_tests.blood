@@ -1,0 +1,355 @@
+/// Canonical `terraform fmt`-style formatter tests, regression round-trip tests,
+/// and seeded property / adversarial fuzzing tests for `hcl`.
+namespace hcl
+
+test "format aligns equals across attribute runs and multiline objects" {
+    let src: str = "a = 1\nlonger_name = 2\nmid = 3\n\nresource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n  instance_type = \"t3.micro\"\n  tags = {\n    Name = \"web\"\n    Environment = \"prod\"\n  }\n}\n"
+    let formatted: str = format_str(src)?
+    let expected: str = "a           = 1\nlonger_name = 2\nmid         = 3\n\nresource \"aws_instance\" \"web\" {\n  ami           = \"ami-123\"\n  instance_type = \"t3.micro\"\n  tags          = {\n    Name        = \"web\"\n    Environment = \"prod\"\n  }\n}\n"
+    assert formatted == expected
+
+    // Round-trip AST equivalence & formatter idempotence
+    let parsed1: Body = parse_body(src)?
+    let parsed2: Body = parse_body(formatted)?
+    assert body_eq_ast(parsed1, parsed2)
+    assert format_body(parsed2) == formatted
+}
+
+test "format options compact dense prefer_ident_keys and align_equals" {
+    let body: Body = parse_body("a = 1\nlonger = [1, 2, 3]\nobj = {\n  \"foo\" = 1\n  \"bar baz\" = 2\n}\nblock {}\n")?
+
+    let opts: FormatOptions = FormatOptions {
+        indent: "  ",
+        align_equals: false,
+        dense: true,
+        compact_arrays: true,
+        compact_objects: true,
+        prefer_ident_keys: true,
+    }
+    let out: str = format_body_with_options(body, opts)
+    assert out == "a = 1\nlonger = [1, 2, 3]\nobj = { foo = 1, \"bar baz\" = 2 }\nblock {}\n"
+
+    let reparsed: Body = parse_body(out)?
+    assert format_body_with_options(reparsed, opts) == out
+    let ctx: Context = Context.new()
+    assert eval_body_to_value(body, ctx)? == eval_body_to_value(reparsed, ctx)?
+}
+
+test "format regressions issues 248 514 548 567" {
+    // Issue #248: literal string containing "${foo}" must escape to "$${foo}"
+    let b248_items: Vec<Structure> = Vec.new()
+    b248_items.push(Structure.Attribute(Attribute {
+        key: "attr",
+        expr: Expr.Str { value: r#"${foo}"#, span: Span.zero() },
+        span: Span.zero(),
+    }))
+    let b248: Body = Body { items: move b248_items, span: Span.zero() }
+    let f248: str = format_body(b248)
+    assert f248 == "attr = \"$$$${foo}\"\n"
+    assert body_eq_ast(parse_body(f248)?, b248)
+
+    // Issue #514: nested collection inside compact function arg object roundtrip
+    let s514: str = "variable \"nested_list\" {\n  type = object({ scopes = optional(list(string), []), path = string })\n}\n"
+    let f514: str = format_str(s514)?
+    assert f514 == s514
+    assert body_eq_ast(parse_body(f514)?, parse_body(s514)?)
+
+    // Issue #548: backspace and form-feed control chars encoded as \u0008 / \u000c
+    let b548_items: Vec<Structure> = Vec.new()
+    b548_items.push(Structure.Attribute(Attribute {
+        key: "a",
+        expr: Expr.Str { value: "a\u{8}b\u{c}c", span: Span.zero() },
+        span: Span.zero(),
+    }))
+    let b548: Body = Body { items: move b548_items, span: Span.zero() }
+    let f548: str = format_body(b548)
+    assert f548 == "a = \"a\\u0008b\\u000cc\"\n"
+    assert body_eq_ast(parse_body(f548)?, b548)
+
+    // Issue #567: keywords true/false/null/for must stay quoted even with prefer_ident_keys
+    let kws: Vec<str> = ["true", "false", "null", "for"]
+    let pref_opts: FormatOptions = FormatOptions {
+        indent: "  ",
+        align_equals: false,
+        dense: false,
+        compact_arrays: false,
+        compact_objects: false,
+        prefer_ident_keys: true,
+    }
+    for kw in kws {
+        let b: Body = parse_body("o = {\n  \"$kw\" = 1\n}\n")?
+        let formatted: str = format_body_with_options(b, pref_opts)
+        assert formatted == "o = {\n  \"$kw\" = 1\n}\n"
+        assert body_eq_ast(parse_body(formatted)?, b)
+    }
+}
+
+test "format expressions traversals for heredocs and templates roundtrip" {
+    let exprs: Vec<str> = [
+        "var.foo[*].bar[1].*.baz.42",
+        "some::namespaced::func(1, [\"two\", \"three\"]...)",
+        "[for item in items : func(item) if item]",
+        "{for key, value in items : upper(key) => lower(value)... if value != null}",
+        "cond_var ? \"yes\" : \"no\"",
+        "(1 + 2) * 3",
+        "1 + 2 * 3",
+        "!flag",
+        "-x",
+    ]
+    for src in exprs {
+        let parsed: Expr = parse_expr(src)?
+        let formatted: str = format_expr(parsed)
+        assert formatted == src
+        let reparsed: Expr = parse_expr(formatted)?
+        assert expr_eq_ast(parsed, reparsed)
+    }
+
+    // Heredoc & indented heredoc roundtrip
+    let hdoc: str = "content {\n  flush  = <<HEREDOC\nfoo\n  bar\nbaz\nHEREDOC\n  indent = <<-EOT\n    hello\n      world\n  EOT\n}\n"
+    let hb: Body = parse_body(hdoc)?
+    let hf: str = format_body(hb)
+    let hr: Body = parse_body(hf)?
+    assert body_eq_ast(hb, hr)
+
+    // Evaluate both original and formatted heredoc body to verify semantic identity!
+    let ctx: Context = Context.new()
+    assert eval_body_to_value(hb, ctx)? == eval_body_to_value(hr, ctx)?
+
+    // Template roundtrip
+    let tmpl_src: str = "%{ for item in items ~}\nHello %{~ if item == \"world\" } World! %{~ else ~} $${item}.%{ endif ~}\n%{ endfor ~}"
+    let t1: Template = parse_template(tmpl_src)?
+    let tf: str = format_template(t1)
+    let t2: Template = parse_template(tf)?
+    assert template_eq_ast(t1, t2)
+}
+
+// --- Seeded Property & Fuzz Tests ---
+
+@derive(Copy)
+priv struct Rng {
+    priv state: u64,
+}
+
+@overflow(wrap)
+priv fn rng_new(seed: u64, mul: u64, add: u64) -> Rng {
+    let s: u64 = seed * mul + add
+    Rng { state: if s == 0u64 { 1u64 } else { s } }
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    let x: u64 = r.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    r.state = x
+    x
+}
+
+priv fn rng_pick(mut r: Rng, bound: u64) -> u64 {
+    rng_next(mut r) % bound
+}
+
+priv fn gen_ident(mut r: Rng, prefix: str) -> str {
+    let id: u64 = rng_pick(mut r, 1000u64)
+    "${prefix}_${id}"
+}
+
+priv fn gen_expr(mut r: Rng, depth: u64) -> Expr {
+    let sp: Span = Span.zero()
+    if depth == 0u64 {
+        let kind: u64 = rng_pick(mut r, 5u64)
+        if kind == 0u64 { return Expr.Null { span: sp } }
+        if kind == 1u64 { return Expr.Bool { value: rng_pick(mut r, 2u64) == 1u64, span: sp } }
+        if kind == 2u64 {
+            let v: i64 = (rng_pick(mut r, 200u64)).to_i64() - 100
+            return Expr.Int { value: v, span: sp }
+        }
+        if kind == 3u64 {
+            let choice: u64 = rng_pick(mut r, 4u64)
+            let s: str = if choice == 0u64 { "hello\nworld" }
+                else if choice == 1u64 { r#"literal ${not_interp}"# }
+                else if choice == 2u64 { "quote\"and\\slash\t!" }
+                else { "plain_text" }
+            return Expr.Str { value: move s, span: sp }
+        }
+        return Expr.Variable { name: gen_ident(mut r, "v"), span: sp }
+    }
+
+    let kind: u64 = rng_pick(mut r, 9u64)
+    if kind == 0u64 {
+        // Tuple
+        let count: u64 = rng_pick(mut r, 4u64)
+        let items: Vec<Expr> = Vec.with_capacity(count)
+        for _ in 0u64..count {
+            items.push(gen_expr(mut r, depth - 1u64))
+        }
+        return Expr.Tuple { items: move items, span: sp }
+    }
+    if kind == 1u64 {
+        // Object
+        let count: u64 = rng_pick(mut r, 3u64)
+        let entries: Vec<ObjectEntry> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let k: ObjectKey = if rng_pick(mut r, 2u64) == 0u64 {
+                ObjectKey.Ident("k_${i}")
+            } else {
+                ObjectKey.Expr(Box.new(Expr.Str { value: "key ${i}", span: sp }))
+            }
+            entries.push(ObjectEntry {
+                key: move k,
+                value: gen_expr(mut r, depth - 1u64),
+                colon: false,
+                span: sp,
+            })
+        }
+        return Expr.Object { entries: move entries, span: sp }
+    }
+    if kind == 2u64 {
+        // Binary op
+        let ops: Vec<BinaryOp> = [.Plus, .Minus, .Mul, .Div, .Eq, .NotEq, .Less, .And, .Or]
+        let op: BinaryOp = ops[rng_pick(mut r, ops.len())]
+        let lhs: Expr = gen_expr(mut r, depth - 1u64)
+        let rhs: Expr = gen_expr(mut r, depth - 1u64)
+        return Expr.Binary { lhs: Box.new(move lhs), op, rhs: Box.new(move rhs), span: sp }
+    }
+    if kind == 3u64 {
+        // Conditional
+        let c: Expr = gen_expr(mut r, depth - 1u64)
+        let t: Expr = gen_expr(mut r, depth - 1u64)
+        let f: Expr = gen_expr(mut r, depth - 1u64)
+        return Expr.Conditional {
+            cond: Box.new(move c),
+            true_expr: Box.new(move t),
+            false_expr: Box.new(move f),
+            span: sp,
+        }
+    }
+    if kind == 4u64 {
+        // Function call
+        let nargs: u64 = rng_pick(mut r, 3u64)
+        let args: Vec<Expr> = Vec.with_capacity(nargs)
+        for _ in 0u64..nargs {
+            args.push(gen_expr(mut r, depth - 1u64))
+        }
+        return Expr.FuncCall {
+            name: FuncName.simple(gen_ident(mut r, "fn")),
+            args: move args,
+            expand_final: nargs > 0u64 && rng_pick(mut r, 3u64) == 0u64,
+            span: sp,
+        }
+    }
+    if kind == 5u64 {
+        // Traversal
+        let ops: Vec<TraversalOp> = Vec.new()
+        ops.push(TraversalOp.GetAttr(gen_ident(mut r, "attr")))
+        if rng_pick(mut r, 2u64) == 0u64 {
+            ops.push(TraversalOp.FullSplat)
+        } else {
+            ops.push(TraversalOp.LegacyIndex(rng_pick(mut r, 5u64)))
+        }
+        return Expr.Traversal {
+            expr: Box.new(Expr.Variable { name: gen_ident(mut r, "base"), span: sp }),
+            ops: move ops,
+            span: sp,
+        }
+    }
+    if kind == 6u64 {
+        // For tuple or object
+        let is_obj: bool = rng_pick(mut r, 2u64) == 1u64
+        let key_expr: Option<Box<Expr>> = if is_obj { .Some(Box.new(gen_expr(mut r, 0u64))) } else { .None }
+        return Expr.For(Box.new(ForExpr {
+            key_var: .Some("k"),
+            value_var: "v",
+            collection: Box.new(gen_expr(mut r, 0u64)),
+            key_expr: move key_expr,
+            value_expr: Box.new(gen_expr(mut r, depth - 1u64)),
+            cond: if rng_pick(mut r, 2u64) == 0u64 { .Some(Box.new(Expr.Bool { value: true, span: sp })) } else { .None },
+            grouping: is_obj && rng_pick(mut r, 2u64) == 1u64,
+            is_object: is_obj,
+            span: sp,
+        }))
+    }
+    if kind == 7u64 {
+        // String template
+        let elems: Vec<TemplateElement> = Vec.new()
+        elems.push(TemplateElement.Literal("pre-"))
+        elems.push(TemplateElement.Interpolation {
+            expr: Box.new(gen_expr(mut r, 0u64)),
+            strip: Strip.None,
+            span: sp,
+        })
+        elems.push(TemplateElement.Literal("-post"))
+        return Expr.StringTemplate {
+            template: Template { elements: move elems, span: sp },
+            span: sp,
+        }
+    }
+    gen_expr(mut r, 0u64)
+}
+
+priv fn gen_body(mut r: Rng, depth: u64) -> Body {
+    let sp: Span = Span.zero()
+    let count: u64 = 1u64 + rng_pick(mut r, 4u64)
+    let items: Vec<Structure> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        if depth > 0u64 && rng_pick(mut r, 3u64) == 0u64 {
+            let labels: Vec<BlockLabel> = Vec.new()
+            if rng_pick(mut r, 2u64) == 0u64 {
+                labels.push(BlockLabel.Str("lbl_${i}"))
+            }
+            items.push(Structure.Block(Block {
+                block_type: "blk_${i}",
+                labels: move labels,
+                body: gen_body(mut r, depth - 1u64),
+                oneline: false,
+                span: sp,
+            }))
+        } else {
+            items.push(Structure.Attribute(Attribute {
+                key: "attr_${i}",
+                expr: gen_expr(mut r, 2u64),
+                span: sp,
+            }))
+        }
+    }
+    Body { items: move items, span: sp }
+}
+
+test "property format roundtrip and idempotence" (seed: u64) {
+    let r: Rng = rng_new(seed, 6364136223846793005u64, 1442695040888963407u64)
+    for _ in 0u64..8u64 {
+        let body: Body = gen_body(mut r, 2u64)
+        let fmt1: str = format_body(body)
+        let parsed1: Body = parse_body(fmt1)?
+        let fmt2: str = format_body(parsed1)
+        let parsed2: Body = parse_body(fmt2)?
+        // Formatter is strictly idempotent AND round-tripped ASTs match identically.
+        assert fmt1 == fmt2
+        assert body_eq_ast(parsed1, parsed2)
+    }
+}
+
+test "fuzz adversarial inputs never trap" (seed: u64) {
+    let r: Rng = rng_new(seed, 2862933555777941757u64, 3037000493u64)
+    let frags: Vec<str> = [
+        "a", "=", "{", "}", "[", "]", "(", ")", "\"", "\\", "\\n", "\\u1234", "\\q",
+        r#"${"#, r#"${~"#, "%{", "%{~", "~}", "if ", "else", "endif", "for ", "in ", "endfor",
+        "<<EOF\n", "<<-EOF\n", "\nEOF\n", "#", "//", "/*", "*/", ".", "..", "...",
+        "::", "=>", "==", "!=", "<=", ">=", "&&", "||", "?", ":", ",", "0", "1.5e-2", "1e+",
+        " ", "\n", "\r\n", "\t", "null", "true", "false", "*", "!", "-", "+", "/", "%",
+    ]
+    let completed: u64 = 0u64
+    for _ in 0u64..25u64 {
+        let pieces: u64 = 1u64 + rng_pick(mut r, 24u64)
+        let s: str = ""
+        for _ in 0u64..pieces {
+            s.push(frags[rng_pick(mut r, frags.len())])
+        }
+        let _ = try { let _ = parse_body(s)?; true } catch { ParseError { .. } => false }
+        let _ = try { let _ = parse_expr(s)?; true } catch { ParseError { .. } => false }
+        let _ = try { let _ = parse_template(s)?; true } catch { ParseError { .. } => false }
+        completed += 1u64
+    }
+    assert completed == 25u64
+}

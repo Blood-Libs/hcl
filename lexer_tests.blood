@@ -1,0 +1,214 @@
+/// Comprehensive lexer, identifier, escape, heredoc, and span tests for HCL2.
+namespace hcl
+
+test "ident validation and object key rules" {
+    assert is_ident("foo")
+    assert is_ident("_foo")
+    assert is_ident("_123")
+    assert is_ident("FOO-bar123")
+    assert is_ident("foo_BAR123")
+    assert is_ident("foo_")
+    assert is_ident("foo-")
+    assert is_ident("fööbär")
+    assert !is_ident("")
+    assert !is_ident("-foo")
+    assert !is_ident("123foo")
+    assert !is_ident("foo bar")
+
+    assert is_valid_object_key("foo")
+    assert is_valid_object_key("in")
+    assert is_valid_object_key("True")
+    assert !is_valid_object_key("true")
+    assert !is_valid_object_key("false")
+    assert !is_valid_object_key("null")
+    assert !is_valid_object_key("for")
+    assert !is_valid_object_key("foo bar")
+    assert !is_valid_object_key("")
+}
+
+test "template marker helpers" {
+    assert escape_markers("foo") == "foo"
+    assert escape_markers(r#"${interpolation}"#) == r#"$${interpolation}"#
+    assert escape_markers(r#"$${escaped}"#) == r#"$$${escaped}"#
+    assert escape_markers("%{if foo}bar%{else}baz%{endif}") == "%%{if foo}bar%%{else}baz%%{endif}"
+
+    assert unescape_markers("foo") == "foo"
+    assert unescape_markers(r#"${a}"#) == r#"${a}"#
+    assert unescape_markers(r#"$${a}"#) == r#"${a}"#
+    assert unescape_markers(r#"$$${a}"#) == r#"$${a}"#
+    assert unescape_markers("%%{if x}y%%{endif}") == "%{if x}y%{endif}"
+
+    assert is_templated(r#"${a}"#)
+    assert is_templated(r#"${"a"}"#)
+    assert is_templated("%{ if foo }foo%{ else }bar%{ endif }")
+    assert is_templated(r#"$${ introduces an ${"interpolation"}"#)
+    assert !is_templated("escaped directive %%{ if foo }foo%%{ endif }")
+    assert !is_templated(r#"escaped interpolation $${a}"#)
+}
+
+test "lex comments hash slash and block" {
+    let src: str = "# hash comment\n// slash comment\na /* inline\nblock */ = 42 // trailing\n"
+    let toks: Vec<Token> = lex(src)?
+    // Expect: Newline, Newline, Ident("a"), Equal, NumberLit("42"), Newline, Eof
+    assert toks.len() == 7u64
+    assert toks[0u64].kind is .Newline
+    assert toks[1u64].kind is .Newline
+    assert toks[2u64].kind is .Ident
+    assert toks[2u64].text == "a"
+    assert toks[2u64].span.line == 3u64
+    assert toks[2u64].span.col == 1u64
+    assert toks[3u64].kind is .Equal
+    assert toks[3u64].span.line == 4u64
+    assert toks[4u64].kind is .NumberLit
+    assert toks[4u64].text == "42"
+    assert toks[5u64].kind is .Newline
+    assert toks[6u64].kind is .Eof
+}
+
+test "lex unterminated block comment fails" {
+    let err: Option<ParseError> = try {
+        let _ = lex("a = 1 /* never closes")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let .Some(e) = err else { assert false; return () }
+    assert e.kind is .UnterminatedComment
+    assert e.span.line == 1u64
+    assert e.span.col == 7u64
+}
+
+test "lex operators punctuation and exact spans" {
+    let src: str = "== != <= >= < > + - * / % ! && || ? : :: => , . ... ( ) [ ] { }"
+    let toks: Vec<Token> = lex(src)?
+    assert toks[0u64].kind is .EqualOp
+    assert toks[0u64].span.start == 0u64
+    assert toks[0u64].span.end == 2u64
+    assert toks[1u64].kind is .NotEqual
+    assert toks[2u64].kind is .LessThanEq
+    assert toks[3u64].kind is .GreaterThanEq
+    assert toks[4u64].kind is .LessThan
+    assert toks[5u64].kind is .GreaterThan
+    assert toks[6u64].kind is .Plus
+    assert toks[7u64].kind is .Minus
+    assert toks[8u64].kind is .Star
+    assert toks[9u64].kind is .Slash
+    assert toks[10u64].kind is .Percent
+    assert toks[11u64].kind is .Bang
+    assert toks[12u64].kind is .And
+    assert toks[13u64].kind is .Or
+    assert toks[14u64].kind is .Question
+    assert toks[15u64].kind is .Colon
+    assert toks[16u64].kind is .DoubleColon
+    assert toks[17u64].kind is .FatArrow
+    assert toks[18u64].kind is .Comma
+    assert toks[19u64].kind is .Dot
+    assert toks[20u64].kind is .Ellipsis
+    assert toks[21u64].kind is .OParen
+    assert toks[22u64].kind is .CParen
+    assert toks[23u64].kind is .OBrack
+    assert toks[24u64].kind is .CBrack
+    assert toks[25u64].kind is .OBrace
+    assert toks[26u64].kind is .CBrace
+    assert toks[27u64].kind is .Eof
+}
+
+test "lex numbers and invalid exponent" {
+    let toks: Vec<Token> = lex("0 42 1.5 1e10 2.5E+3 42e-3 18446744073709551616")?
+    assert toks.len() == 8u64
+    assert toks[0u64].text == "0"
+    assert toks[1u64].text == "42"
+    assert toks[2u64].text == "1.5"
+    assert toks[3u64].text == "1e10"
+    assert toks[4u64].text == "2.5E+3"
+    assert toks[5u64].text == "42e-3"
+    assert toks[6u64].text == "18446744073709551616"
+
+    let bad: bool = try {
+        let _ = lex("1e+")?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .InvalidNumber,
+    }
+    assert bad
+}
+
+test "lex valid and invalid string escapes" {
+    let toks: Vec<Token> = lex(r#""a\nb\rc\td\\e\"f\u2665g\U0001f600h$${x}%%{y}""#)?
+    assert toks.len() == 4u64
+    assert toks[0u64].kind is .OQuote
+    assert toks[1u64].kind is .QuotedLit
+    assert toks[1u64].text == "a\nb\rc\td\\e\"f\u{2665}g\u{1f600}h$${x}%{y}"
+    assert toks[2u64].kind is .CQuote
+
+    // Reject invalid escapes including JSON-only \b, \f, \/ (upstream issue #548)
+    let invalids: Vec<str> = [
+        r#""\q""#,
+        r#""pre\qpost""#,
+        r#""z\ay""#,
+        r#""\x41""#,
+        r#""\0""#,
+        r#""\v""#,
+        r#""\'""#,
+        r#""\b""#,
+        r#""\f""#,
+        r#""\/""#,
+        r#""\u123""#,
+        r#""\uD800""#,
+        r#""\U00110000""#,
+        "\"line1\nline2\"",
+    ]
+    for s in invalids {
+        let failed: bool = try {
+            let _ = lex(s)?
+            false
+        } catch {
+            ParseError { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "lex quoted template with strips and nested braces" {
+    let src: str = r#""hi ${~ { a = 1 }.a ~} %{~ if ok ~}yes%{ endif }""#
+    let toks: Vec<Token> = lex(src)?
+    assert toks[0u64].kind is .OQuote
+    assert toks[1u64].kind is .QuotedLit
+    assert toks[1u64].text == "hi "
+    assert toks[2u64].kind is .TemplateInterpStrip
+    assert toks[3u64].kind is .OBrace
+    assert toks[7u64].kind is .CBrace
+    assert toks[10u64].kind is .TemplateSeqEndStrip
+    assert toks[11u64].kind is .QuotedLit
+    assert toks[11u64].text == " "
+    assert toks[12u64].kind is .TemplateControlStrip
+}
+
+test "lex heredoc valid and invalid openings" {
+    let src: str = "a = <<-EOF\n  hello\n  EOF\n"
+    let toks: Vec<Token> = lex(src)?
+    assert toks[2u64].kind is .OHeredocIndent
+    assert toks[2u64].text == "EOF"
+    assert toks[3u64].kind is .TemplateLit
+    assert toks[3u64].text == "  hello\n"
+    assert toks[4u64].kind is .CHeredoc
+    assert toks[4u64].text == "EOF"
+
+    // Comment after opening delimiter is invalid per HCL2 specsuite (invalid-heredoc.hcl)
+    let bad_open: bool = try {
+        let _ = lex("source = <<-EOF # invalid\n  EOF\n")?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .InvalidHeredoc,
+    }
+    assert bad_open
+
+    // Unterminated heredoc fails cleanly
+    let bad_eof: bool = try {
+        let _ = lex("source = <<EOF\nhello\n")?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .UnterminatedHeredoc,
+    }
+    assert bad_eof
+}

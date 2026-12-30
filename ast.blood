@@ -1,0 +1,544 @@
+/// Complete typed Abstract Syntax Tree (AST) for HCL2 bodies, blocks, attributes,
+/// expressions, traversals, splats, `for` expressions, heredocs, and templates.
+namespace hcl
+
+/// Whitespace strip behavior on template interpolations (`${~ ... ~}`) and
+/// directives (`%{~ ... ~}`).
+@derive(Copy, Eq, Show)
+pub enum Strip {
+    None,
+    Start,
+    End,
+    Both,
+}
+
+/// Construct `Strip` from `(strip_start, strip_end)` flags.
+@inline
+priv fn strip_from_flags(start: bool, end: bool) -> Strip {
+    if start && end {
+        Strip.Both
+    } else if start {
+        Strip.Start
+    } else if end {
+        Strip.End
+    } else {
+        Strip.None
+    }
+}
+
+/// Whether whitespace immediately preceding this marker should be stripped.
+@inline
+pub fn Strip.strip_start(s: Strip) -> bool {
+    s is .Start | .Both
+}
+
+/// Whether whitespace immediately following this marker should be stripped.
+@inline
+pub fn Strip.strip_end(s: Strip) -> bool {
+    s is .End | .Both
+}
+
+/// HCL2 unary operators (`-`, `!`).
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+/// Static source spelling of a unary operator.
+@inline
+pub fn UnaryOp.as_str(op: UnaryOp) -> str {
+    match op {
+        .Neg => "-",
+        .Not => "!",
+    }
+}
+
+/// HCL2 binary operators with exact specification precedence levels.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Eq,
+    NotEq,
+    LessEq,
+    GreaterEq,
+    Less,
+    Greater,
+    Plus,
+    Minus,
+    Mul,
+    Div,
+    Mod,
+    And,
+    Or,
+}
+
+/// Static source spelling of a binary operator.
+pub fn BinaryOp.as_str(op: BinaryOp) -> str {
+    match op {
+        .Eq => "==",
+        .NotEq => "!=",
+        .LessEq => "<=",
+        .GreaterEq => ">=",
+        .Less => "<",
+        .Greater => ">",
+        .Plus => "+",
+        .Minus => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .And => "&&",
+        .Or => "||",
+    }
+}
+
+/// Operator precedence level (higher binds tighter). All HCL2 binary operators
+/// are left-associative within their level.
+@inline
+pub fn BinaryOp.precedence(op: BinaryOp) -> u8 {
+    match op {
+        .Mul | .Div | .Mod => 6u8,
+        .Plus | .Minus => 5u8,
+        .LessEq | .GreaterEq | .Less | .Greater => 4u8,
+        .Eq | .NotEq => 3u8,
+        .And => 2u8,
+        .Or => 1u8,
+    }
+}
+
+/// An HCL2 configuration body: a sequence of attributes and nested blocks.
+@derive(Eq, Show)
+pub struct Body {
+    pub items: Vec<Structure>,
+    pub span: Span,
+}
+
+/// Construct an empty `Body`.
+pub fn Body.empty() -> Body {
+    Body { items: Vec.new(), span: Span.zero() }
+}
+
+/// A top-level or block-body element: either an attribute or a nested block.
+@derive(Eq, Show)
+pub enum Structure {
+    Attribute(Attribute),
+    Block(Block),
+}
+
+/// An HCL2 attribute assignment (`key = expr`).
+@derive(Eq, Show)
+pub struct Attribute {
+    pub key: str,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+/// A block label: either a bare identifier (`label`) or a quoted string (`"label"`).
+@derive(Eq, Show)
+pub enum BlockLabel {
+    Ident(str),
+    Str(str),
+}
+
+/// Extract the string text of a block label regardless of quoting.
+pub fn BlockLabel.as_str_view(label: BlockLabel) -> view str {
+    match label {
+        .Ident(s) => s,
+        .Str(s) => s,
+    }
+}
+
+/// An HCL2 block (`type "label1" label2 { ... }`).
+@derive(Eq, Show)
+pub struct Block {
+    pub block_type: str,
+    pub labels: Vec<BlockLabel>,
+    pub body: Body,
+    pub oneline: bool,
+    pub span: Span,
+}
+
+/// A postfix traversal step applied to an expression.
+@derive(Eq, Show)
+pub enum TraversalOp {
+    /// Attribute access `.ident`
+    GetAttr(str),
+    /// Index access `[expr]`
+    Index(Box<Expr>),
+    /// Legacy numeric index `.0`
+    LegacyIndex(u64),
+    /// Attribute-only splat `.*`
+    AttrSplat,
+    /// Full splat `[*]`
+    FullSplat,
+}
+
+/// Key of an HCL2 object literal entry.
+@derive(Eq, Show)
+pub enum ObjectKey {
+    /// Bare identifier key (`foo = 1`).
+    Ident(str),
+    /// Arbitrary key expression (`"a" = 1`, `(var.k) = 1`, `var.k = 1`).
+    Expr(Box<Expr>),
+}
+
+/// One key-value entry in an HCL2 object literal (`{ k = v }` or `{ "k": v }`).
+@derive(Eq, Show)
+pub struct ObjectEntry {
+    pub key: ObjectKey,
+    pub value: Expr,
+    pub colon: bool,
+    pub span: Span,
+}
+
+/// Function name with optional provider/module namespaces (`provider::aws::fn`).
+@derive(Eq, Show)
+pub struct FuncName {
+    pub namespaces: Vec<str>,
+    pub name: str,
+}
+
+/// Construct a simple un-namespaced function name.
+pub fn FuncName.simple(name: str) -> FuncName {
+    FuncName { namespaces: Vec.new(), name: name.clone() }
+}
+
+/// Format full qualified function name (`a::b::c`).
+pub fn FuncName.full_name(f: FuncName) -> str {
+    if f.namespaces.is_empty() {
+        return f.name.clone()
+    }
+    let out: str = std.text.with_capacity(f.name.len() + 16u64)
+    for part in f.namespaces {
+        out.push(part)
+        out.push("::")
+    }
+    out.push(f.name)
+    out
+}
+
+/// An HCL2 `for` expression producing either a tuple (`[for ...]`) or an object (`{for ...}`).
+@derive(Eq, Show)
+pub struct ForExpr {
+    pub key_var: Option<str>,
+    pub value_var: str,
+    pub collection: Box<Expr>,
+    pub key_expr: Option<Box<Expr>>,
+    pub value_expr: Box<Expr>,
+    pub cond: Option<Box<Expr>>,
+    pub grouping: bool,
+    pub is_object: bool,
+    pub span: Span,
+}
+
+/// A parsed HCL2 template (used for quoted string templates, heredocs, and standalone templates).
+@derive(Eq, Show)
+pub struct Template {
+    pub elements: Vec<TemplateElement>,
+    pub span: Span,
+}
+
+/// Construct an empty `Template`.
+pub fn Template.empty() -> Template {
+    Template { elements: Vec.new(), span: Span.zero() }
+}
+
+/// A single element inside an HCL2 template.
+@derive(Eq, Show)
+pub enum TemplateElement {
+    Literal(str),
+    Interpolation {
+        expr: Box<Expr>,
+        strip: Strip,
+        span: Span,
+    },
+    If {
+        cond: Box<Expr>,
+        true_body: Template,
+        false_body: Option<Template>,
+        if_strip: Strip,
+        else_strip: Strip,
+        endif_strip: Strip,
+        span: Span,
+    },
+    For {
+        key_var: Option<str>,
+        value_var: str,
+        collection: Box<Expr>,
+        body: Template,
+        for_strip: Strip,
+        endfor_strip: Strip,
+        span: Span,
+    },
+}
+
+/// Return the outer strip behavior of a template element for neighbor whitespace stripping.
+pub fn TemplateElement.leading_strip(elem: TemplateElement) -> Strip {
+    match elem {
+        .Literal(_) => Strip.None,
+        .Interpolation { strip, .. } => strip,
+        .If { if_strip, .. } => if_strip,
+        .For { for_strip, .. } => for_strip,
+    }
+}
+
+/// Return the trailing strip behavior of a template element for neighbor whitespace stripping.
+pub fn TemplateElement.trailing_strip(elem: TemplateElement) -> Strip {
+    match elem {
+        .Literal(_) => Strip.None,
+        .Interpolation { strip, .. } => strip,
+        .If { endif_strip, .. } => endif_strip,
+        .For { endfor_strip, .. } => endfor_strip,
+    }
+}
+
+/// An HCL2 heredoc template (`<<EOF ... EOF` or indented `<<-EOF ... EOF`).
+@derive(Eq, Show)
+pub struct Heredoc {
+    pub delimiter: str,
+    pub indented: bool,
+    pub stripped_indent: u64,
+    pub indent_tab: bool,
+    pub template: Template,
+    pub span: Span,
+}
+
+/// An HCL2 expression AST node.
+@derive(Eq, Show)
+pub enum Expr {
+    Null { span: Span },
+    Bool { value: bool, span: Span },
+    Int { value: i64, span: Span },
+    Float { value: f64, span: Span },
+    Str { value: str, span: Span },
+    StringTemplate { template: Template, span: Span },
+    Heredoc(Box<Heredoc>),
+    Tuple { items: Vec<Expr>, span: Span },
+    Object { entries: Vec<ObjectEntry>, span: Span },
+    Variable { name: str, span: Span },
+    Traversal { expr: Box<Expr>, ops: Vec<TraversalOp>, span: Span },
+    FuncCall { name: FuncName, args: Vec<Expr>, expand_final: bool, span: Span },
+    Paren { expr: Box<Expr>, span: Span },
+    Conditional { cond: Box<Expr>, true_expr: Box<Expr>, false_expr: Box<Expr>, span: Span },
+    Unary { op: UnaryOp, expr: Box<Expr>, span: Span },
+    Binary { lhs: Box<Expr>, op: BinaryOp, rhs: Box<Expr>, span: Span },
+    For(Box<ForExpr>),
+}
+
+/// Source span of any expression node.
+pub fn Expr.span(e: Expr) -> Span {
+    match e {
+        .Null { span } => span,
+        .Bool { span, .. } => span,
+        .Int { span, .. } => span,
+        .Float { span, .. } => span,
+        .Str { span, .. } => span,
+        .StringTemplate { span, .. } => span,
+        .Heredoc(h) => h.view().span,
+        .Tuple { span, .. } => span,
+        .Object { span, .. } => span,
+        .Variable { span, .. } => span,
+        .Traversal { span, .. } => span,
+        .FuncCall { span, .. } => span,
+        .Paren { span, .. } => span,
+        .Conditional { span, .. } => span,
+        .Unary { span, .. } => span,
+        .Binary { span, .. } => span,
+        .For(f) => f.view().span,
+    }
+}
+
+// --- Structural equality ignoring spans (for formatter round-trip verification) ---
+
+/// Structural equality of two `Body` ASTs ignoring source spans and formatting metadata.
+pub fn body_eq_ast(a: Body, b: Body) -> bool {
+    if a.items.len() != b.items.len() {
+        return false
+    }
+    for i in 0u64..a.items.len() {
+        if !structure_eq_ast(a.items[i], b.items[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn structure_eq_ast(a: Structure, b: Structure) -> bool {
+    match (a, b) {
+        (.Attribute(x), .Attribute(y)) => x.key == y.key && expr_eq_ast(x.expr, y.expr),
+        (.Block(x), .Block(y)) => {
+            x.block_type == y.block_type && x.labels == y.labels && body_eq_ast(x.body, y.body)
+        },
+        _ => false,
+    }
+}
+
+pub fn template_eq_ast(a: Template, b: Template) -> bool {
+    if a.elements.len() != b.elements.len() {
+        return false
+    }
+    for i in 0u64..a.elements.len() {
+        if !template_elem_eq_ast(a.elements[i], b.elements[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn template_elem_eq_ast(a: TemplateElement, b: TemplateElement) -> bool {
+    match (a, b) {
+        (.Literal(x), .Literal(y)) => x == y,
+        (.Interpolation { expr: ex, strip: sx, .. }, .Interpolation { expr: ey, strip: sy, .. }) => {
+            sx == sy && expr_eq_ast(ex.view(), ey.view())
+        },
+        (
+            .If { cond: cx, true_body: tx, false_body: fx, if_strip: isx, else_strip: esx, endif_strip: endx, .. },
+            .If { cond: cy, true_body: ty, false_body: fy, if_strip: isy, else_strip: esy, endif_strip: endy, .. },
+        ) => {
+            if isx != isy || esx != esy || endx != endy {
+                return false
+            }
+            if !expr_eq_ast(cx.view(), cy.view()) || !template_eq_ast(tx, ty) {
+                return false
+            }
+            match (fx, fy) {
+                (.None, .None) => true,
+                (.Some(a_fb), .Some(b_fb)) => template_eq_ast(a_fb, b_fb),
+                _ => false,
+            }
+        },
+        (
+            .For { key_var: kx, value_var: vx, collection: cx, body: bx, for_strip: fsx, endfor_strip: esx, .. },
+            .For { key_var: ky, value_var: vy, collection: cy, body: by, for_strip: fsy, endfor_strip: esy, .. },
+        ) => {
+            kx == ky
+                && vx == vy
+                && fsx == fsy
+                && esx == esy
+                && expr_eq_ast(cx.view(), cy.view())
+                && template_eq_ast(bx, by)
+        },
+        _ => false,
+    }
+}
+
+priv fn traversal_op_eq_ast(a: TraversalOp, b: TraversalOp) -> bool {
+    match (a, b) {
+        (.GetAttr(x), .GetAttr(y)) => x == y,
+        (.LegacyIndex(x), .LegacyIndex(y)) => x == y,
+        (.AttrSplat, .AttrSplat) => true,
+        (.FullSplat, .FullSplat) => true,
+        (.Index(x), .Index(y)) => expr_eq_ast(x.view(), y.view()),
+        _ => false,
+    }
+}
+
+priv fn object_key_eq_ast(a: ObjectKey, b: ObjectKey) -> bool {
+    match (a, b) {
+        (.Ident(x), .Ident(y)) => x == y,
+        (.Expr(x), .Expr(y)) => expr_eq_ast(x.view(), y.view()),
+        _ => false,
+    }
+}
+
+/// Structural equality of two `Expr` ASTs ignoring source spans.
+pub fn expr_eq_ast(a: Expr, b: Expr) -> bool {
+    match (a, b) {
+        (.Null { .. }, .Null { .. }) => true,
+        (.Bool { value: x, .. }, .Bool { value: y, .. }) => x == y,
+        (.Int { value: x, .. }, .Int { value: y, .. }) => x == y,
+        (.Float { value: x, .. }, .Float { value: y, .. }) => x == y,
+        (.Str { value: x, .. }, .Str { value: y, .. }) => x == y,
+        (.StringTemplate { template: x, .. }, .StringTemplate { template: y, .. }) => {
+            template_eq_ast(x, y)
+        },
+        (.Heredoc(xh), .Heredoc(yh)) => {
+            let x: view Heredoc = xh.view()
+            let y: view Heredoc = yh.view()
+            x.delimiter == y.delimiter && x.indented == y.indented && template_eq_ast(x.template, y.template)
+        },
+        (.Tuple { items: xs, .. }, .Tuple { items: ys, .. }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0u64..xs.len() {
+                if !expr_eq_ast(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Object { entries: xs, .. }, .Object { entries: ys, .. }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0u64..xs.len() {
+                if !object_key_eq_ast(xs[i].key, ys[i].key) || !expr_eq_ast(xs[i].value, ys[i].value) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Variable { name: x, .. }, .Variable { name: y, .. }) => x == y,
+        (.Traversal { expr: ex, ops: ox, .. }, .Traversal { expr: ey, ops: oy, .. }) => {
+            if !expr_eq_ast(ex.view(), ey.view()) || ox.len() != oy.len() {
+                return false
+            }
+            for i in 0u64..ox.len() {
+                if !traversal_op_eq_ast(ox[i], oy[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.FuncCall { name: nx, args: ax, expand_final: ex, .. }, .FuncCall { name: ny, args: ay, expand_final: ey, .. }) => {
+            if nx != ny || ex != ey || ax.len() != ay.len() {
+                return false
+            }
+            for i in 0u64..ax.len() {
+                if !expr_eq_ast(ax[i], ay[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Paren { expr: x, .. }, .Paren { expr: y, .. }) => expr_eq_ast(x.view(), y.view()),
+        (
+            .Conditional { cond: cx, true_expr: tx, false_expr: fx, .. },
+            .Conditional { cond: cy, true_expr: ty, false_expr: fy, .. },
+        ) => expr_eq_ast(cx.view(), cy.view()) && expr_eq_ast(tx.view(), ty.view()) && expr_eq_ast(fx.view(), fy.view()),
+        (.Unary { op: ox, expr: ex, .. }, .Unary { op: oy, expr: ey, .. }) => {
+            ox == oy && expr_eq_ast(ex.view(), ey.view())
+        },
+        (.Binary { lhs: lx, op: ox, rhs: rx, .. }, .Binary { lhs: ly, op: oy, rhs: ry, .. }) => {
+            ox == oy && expr_eq_ast(lx.view(), ly.view()) && expr_eq_ast(rx.view(), ry.view())
+        },
+        (.For(xf), .For(yf)) => {
+            let x: view ForExpr = xf.view()
+            let y: view ForExpr = yf.view()
+            if x.key_var != y.key_var
+                || x.value_var != y.value_var
+                || x.grouping != y.grouping
+                || x.is_object != y.is_object
+            {
+                return false
+            }
+            if !expr_eq_ast(x.collection.view(), y.collection.view()) || !expr_eq_ast(x.value_expr.view(), y.value_expr.view()) {
+                return false
+            }
+            let keq: bool = match (x.key_expr, y.key_expr) {
+                (.None, .None) => true,
+                (.Some(kx), .Some(ky)) => expr_eq_ast(kx.view(), ky.view()),
+                _ => false,
+            }
+            if !keq {
+                return false
+            }
+            match (x.cond, y.cond) {
+                (.None, .None) => true,
+                (.Some(cx), .Some(cy)) => expr_eq_ast(cx.view(), cy.view()),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}

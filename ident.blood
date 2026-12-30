@@ -1,0 +1,201 @@
+/// HCL2 identifier validation, Unicode character classification, and template marker helpers.
+namespace hcl
+
+/// Returns `true` if scalar `c` is a valid HCL2 identifier start character
+/// (Unicode alphabetic or `_`).
+@inline
+pub fn is_id_start(c: std.text.Char) -> bool {
+    let raw: u32 = c
+    if raw < 128u32 {
+        let b: u8 = raw.to_u8()
+        (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+    } else {
+        std.text.is_alphabetic(c)
+    }
+}
+
+/// Returns `true` if scalar `c` is a valid HCL2 identifier continue character
+/// (Unicode alphanumeric, `_`, `-`, or common Unicode combining marks).
+@inline
+pub fn is_id_continue(c: std.text.Char) -> bool {
+    let raw: u32 = c
+    if raw < 128u32 {
+        let b: u8 = raw.to_u8()
+        (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+    } else {
+        std.text.is_alphanumeric(c) || is_unicode_combining_or_connector(raw)
+    }
+}
+
+/// Covers Unicode Mn/Mc combining diacritics and Pc connector punctuation used in XID_Continue.
+@inline
+priv fn is_unicode_combining_or_connector(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || cp == 0x203Fu32
+        || cp == 0x2040u32
+        || cp == 0x2054u32
+        || cp == 0xFE33u32
+        || cp == 0xFE34u32
+        || cp == 0xFE4Du32
+        || cp == 0xFE4Eu32
+        || cp == 0xFE4Fu32
+        || cp == 0xFF3Fu32
+}
+
+/// Returns `true` if `s` is a valid HCL2 identifier.
+pub fn is_ident(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let first: std.text.Decoded = std.text.decode_char(s, 0u64)
+    if !is_id_start(first.c) {
+        return false
+    }
+    let at: u64 = first.len
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if !is_id_continue(d.c) {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
+
+/// Returns `true` if `s` is valid as an unquoted HCL2 object key.
+///
+/// Identifiers `true`, `false`, `null`, and `for` have special meaning at object key
+/// position in HCL2 and must be quoted when used as literal object keys.
+pub fn is_valid_object_key(s: str) -> bool {
+    if !is_ident(s) {
+        return false
+    }
+    s != "true" && s != "false" && s != "null" && s != "for"
+}
+
+/// Returns `true` if `s` contains an unescaped template interpolation (`${`)
+/// or directive (`%{`) start marker.
+pub fn is_templated(s: str) -> bool {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n < 3u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let b: u8 = bs[i]
+        if (b == '$' || b == '%') {
+            if i + 2u64 < n && bs[i + 1u64] == b && bs[i + 2u64] == '{' {
+                i += 3u64
+                continue
+            }
+            if bs[i + 1u64] == '{' {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Escapes `${` and `%{` template start markers to `$${` and `%%{`.
+pub fn escape_markers(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n < 2u64 {
+        return s.clone()
+    }
+    // Fast scan to avoid allocating when there are no markers.
+    let found: bool = false
+    let scan: u64 = 0u64
+    while scan + 1u64 < n {
+        let b: u8 = bs[scan]
+        if (b == '$' || b == '%') && bs[scan + 1u64] == '{' {
+            found = true
+            break
+        }
+        scan += 1u64
+    }
+    if !found {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(n + 8u64)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let b: u8 = bs[i]
+        if (b == '$' || b == '%') && bs[i + 1u64] == '{' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '$' {
+                out.push(r#"$${"#)
+            } else {
+                out.push("%%{")
+            }
+            i += 2u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        out.push(s[start..n])
+    }
+    out
+}
+
+/// Unescapes `$${` and `%%{` markers in a raw template literal back to `${` and `%{`.
+pub fn unescape_markers(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n < 3u64 {
+        return s.clone()
+    }
+    let found: bool = false
+    let scan: u64 = 0u64
+    while scan + 2u64 < n {
+        let b: u8 = bs[scan]
+        if (b == '$' || b == '%') && bs[scan + 1u64] == b && bs[scan + 2u64] == '{' {
+            found = true
+            break
+        }
+        scan += 1u64
+    }
+    if !found {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(n)
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        let b: u8 = bs[i]
+        if (b == '$' || b == '%') && bs[i + 1u64] == b && bs[i + 2u64] == '{' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '$' {
+                out.push(r#"${"#)
+            } else {
+                out.push("%{")
+            }
+            i += 3u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        out.push(s[start..n])
+    }
+    out
+}

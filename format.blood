@@ -1,0 +1,741 @@
+/// Canonical `terraform fmt`-style HCL2 formatter with `=` alignment across consecutive
+/// attribute runs and multiline objects, clean indentation, strict HCL2 string/marker
+/// escaping, and AST-equivalent round-trip formatting.
+namespace hcl
+
+/// Configuration options for the HCL2 formatter.
+@derive(Eq, Show)
+pub struct FormatOptions {
+    /// One level of indentation (default: two spaces `"  "`).
+    pub indent: str = "  ",
+    /// Align `=` across consecutive attributes and multiline object keys (style `terraform fmt`).
+    pub align_equals: bool = true,
+    /// Omit blank lines between adjacent blocks and attributes.
+    pub dense: bool = false,
+    /// Format tuples inline (`[1, 2, 3]`) instead of multiline.
+    pub compact_arrays: bool = false,
+    /// Format objects inline (`{ a = 1, b = 2 }`) instead of multiline.
+    pub compact_objects: bool = false,
+    /// Emit valid-identifier string object keys without quotes (`foo = 1` vs `"foo" = 1`).
+    pub prefer_ident_keys: bool = false,
+}
+
+/// Default canonical formatter options (`terraform fmt` style).
+pub fn FormatOptions.default() -> FormatOptions {
+    FormatOptions {
+        indent: "  ",
+        align_equals: true,
+        dense: false,
+        compact_arrays: false,
+        compact_objects: false,
+        prefer_ident_keys: false,
+    }
+}
+
+priv struct FmtState {
+    priv out: str,
+    priv opts: FormatOptions,
+    priv indent_level: u64,
+    priv compact_depth: u64,
+}
+
+priv fn FmtState.new(opts: FormatOptions) -> FmtState {
+    FmtState {
+        out: std.text.with_capacity(256u64),
+        opts: opts.clone(),
+        indent_level: 0u64,
+        compact_depth: 0u64,
+    }
+}
+
+@inline
+priv fn FmtState.is_compact_arrays(f: FmtState) -> bool {
+    f.opts.compact_arrays || f.compact_depth > 0u64
+}
+
+@inline
+priv fn FmtState.is_compact_objects(f: FmtState) -> bool {
+    f.opts.compact_objects || f.compact_depth > 0u64
+}
+
+priv fn FmtState.write_indent(mut f: FmtState, level: u64) {
+    for _ in 0u64..level {
+        f.out.push(f.opts.indent)
+    }
+}
+
+// --- Public Formatting Entrypoints ---
+
+/// Format an HCL2 `Body` using default canonical `terraform fmt`-style options.
+pub fn format_body(body: Body) -> str {
+    format_body_with_options(body, FormatOptions.default())
+}
+
+/// Format an HCL2 `Body` with custom `FormatOptions`.
+pub fn format_body_with_options(body: Body, opts: FormatOptions) -> str {
+    let f: FmtState = FmtState.new(opts)
+    fmt_body(body, mut f)
+    move f.out
+}
+
+/// Format an HCL2 `Expr` using default canonical options.
+pub fn format_expr(expr: Expr) -> str {
+    format_expr_with_options(expr, FormatOptions.default())
+}
+
+/// Format an HCL2 `Expr` with custom `FormatOptions`.
+pub fn format_expr_with_options(expr: Expr, opts: FormatOptions) -> str {
+    let f: FmtState = FmtState.new(opts)
+    fmt_expr(expr, mut f)
+    move f.out
+}
+
+/// Format a standalone HCL2 `Template`.
+pub fn format_template(tmpl: Template) -> str {
+    let f: FmtState = FmtState.new(FormatOptions.default())
+    fmt_template_raw(tmpl, mut f)
+    move f.out
+}
+
+/// Format an evaluated `Value` as HCL2 syntax.
+pub fn format_value(val: Value) -> str {
+    format_expr(val.to_expr())
+}
+
+// --- Body & Block Formatting ---
+
+priv fn fmt_body(body: Body, mut f: FmtState) {
+    let n: u64 = body.items.len()
+    let i: u64 = 0u64
+    let prev_was_block: bool = false
+    let prev_was_attr: bool = false
+
+    while i < n {
+        match body.items[i] {
+            .Attribute(_) => {
+                // Find the end of this consecutive attribute run to align `=`.
+                let run_end: u64 = i
+                let max_key_len: u64 = 0u64
+                while run_end < n {
+                    match body.items[run_end] {
+                        .Attribute(attr) => {
+                            let kw: u64 = std.text.char_count(attr.key)
+                            if kw > max_key_len {
+                                max_key_len = kw
+                            }
+                            run_end += 1u64
+                        },
+                        .Block(_) => break,
+                    }
+                }
+
+                if prev_was_block && !f.opts.dense {
+                    f.out.push_byte('\n')
+                }
+
+                for k in i..run_end {
+                    match body.items[k] {
+                        .Attribute(attr) => {
+                            f.write_indent(f.indent_level)
+                            f.out.push(attr.key)
+                            if f.opts.align_equals {
+                                let kw: u64 = std.text.char_count(attr.key)
+                                let pad: u64 = if max_key_len > kw { max_key_len - kw } else { 0u64 }
+                                for _ in 0u64..pad {
+                                    f.out.push_byte(' ')
+                                }
+                            }
+                            f.out.push(" = ")
+                            fmt_expr(attr.expr, mut f)
+                            f.out.push_byte('\n')
+                        },
+                        .Block(_) => {},
+                    }
+                }
+
+                prev_was_attr = true
+                prev_was_block = false
+                i = run_end
+            },
+            .Block(blk) => {
+                if (prev_was_attr || prev_was_block) && !f.opts.dense {
+                    f.out.push_byte('\n')
+                }
+                fmt_block(blk, mut f)
+                prev_was_block = true
+                prev_was_attr = false
+                i += 1u64
+            },
+        }
+    }
+}
+
+priv fn fmt_block(blk: Block, mut f: FmtState) {
+    f.write_indent(f.indent_level)
+    f.out.push(blk.block_type)
+    for i in 0u64..blk.labels.len() {
+        f.out.push_byte(' ')
+        match blk.labels[i] {
+            .Ident(s) => f.out.push(s),
+            .Str(s) => fmt_quoted_string(s, mut f.out),
+        }
+    }
+    if blk.body.items.is_empty() {
+        f.out.push(" {}\n")
+        return ()
+    }
+    f.out.push(" {\n")
+    f.indent_level += 1u64
+    fmt_body(blk.body, mut f)
+    f.indent_level -= 1u64
+    f.write_indent(f.indent_level)
+    f.out.push("}\n")
+}
+
+// --- String & Escape Formatting ---
+
+/// Append `s` with HCL2 quoted string escapes AND template marker escapes (`${` -> `$${`).
+priv fn fmt_escaped_string_content(s: str, mut out: str) {
+    let escaped_markers: str = escape_markers(s)
+    fmt_escape_quoted_chars(escaped_markers, mut out)
+}
+
+/// Append `s` escaping control characters, `\"`, and `\\` (does NOT double-escape markers).
+priv fn fmt_escape_quoted_chars(s: str, mut out: str) {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let hex_digits: view str = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '"' {
+            out.push("\\\"")
+            i += 1u64
+        } else if b == '\\' {
+            out.push("\\\\")
+            i += 1u64
+        } else if b == '\n' {
+            out.push("\\n")
+            i += 1u64
+        } else if b == '\r' {
+            out.push("\\r")
+            i += 1u64
+        } else if b == '\t' {
+            out.push("\\t")
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            // HCL2 does not support JSON's `\b` or `\f`; emit `\u00XX`.
+            out.push("\\u00")
+            let hi: u64 = (b >> 4u8).to_u64()
+            let lo: u64 = (b & 0x0Fu8).to_u64()
+            out.push(hex_digits[hi..hi + 1u64])
+            out.push(hex_digits[lo..lo + 1u64])
+            i += 1u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            out.push(s[i..i + d.len])
+            i += d.len
+        }
+    }
+}
+
+priv fn fmt_quoted_string(s: str, mut out: str) {
+    out.push_byte('"')
+    fmt_escaped_string_content(s, mut out)
+    out.push_byte('"')
+}
+
+// --- Expression Formatting ---
+
+priv fn fmt_expr(expr: Expr, mut f: FmtState) {
+    match expr {
+        .Null { .. } => f.out.push("null"),
+        .Bool { value, .. } => f.out.push(if value { "true" } else { "false" }),
+        .Int { value, .. } => std.text.push_i64(mut f.out, value),
+        .Float { value, .. } => f.out.push(format_f64_hcl(value)),
+        .Str { value, .. } => fmt_quoted_string(value, mut f.out),
+        .StringTemplate { template, .. } => {
+            f.out.push_byte('"')
+            fmt_template_quoted(template, mut f)
+            f.out.push_byte('"')
+        },
+        .Heredoc(hb) => fmt_heredoc(hb.view(), mut f),
+        .Variable { name, .. } => f.out.push(name),
+        .Paren { expr: inner, .. } => {
+            f.out.push_byte('(')
+            fmt_expr(inner.view(), mut f)
+            f.out.push_byte(')')
+        },
+        .Tuple { items, .. } => fmt_tuple(items, mut f),
+        .Object { entries, .. } => fmt_object(entries, mut f),
+        .Traversal { expr: base, ops, .. } => {
+            let need_paren: bool = match base.view() {
+                .Binary { .. } | .Unary { .. } | .Conditional { .. } => true,
+                _ => false,
+            }
+            if need_paren { f.out.push_byte('(') }
+            fmt_expr(base.view(), mut f)
+            if need_paren { f.out.push_byte(')') }
+            for i in 0u64..ops.len() {
+                match ops[i] {
+                    .GetAttr(attr) => {
+                        f.out.push_byte('.')
+                        f.out.push(attr)
+                    },
+                    .LegacyIndex(idx) => {
+                        f.out.push_byte('.')
+                        std.text.push_u64(mut f.out, idx)
+                    },
+                    .AttrSplat => f.out.push(".*"),
+                    .FullSplat => f.out.push("[*]"),
+                    .Index(idx_box) => {
+                        f.out.push_byte('[')
+                        f.compact_depth += 1u64
+                        fmt_expr(idx_box.view(), mut f)
+                        f.compact_depth -= 1u64
+                        f.out.push_byte(']')
+                    },
+                }
+            }
+        },
+        .FuncCall { name, args, expand_final, .. } => {
+            f.out.push(name.full_name())
+            f.out.push_byte('(')
+            f.compact_depth += 1u64
+            for i in 0u64..args.len() {
+                if i > 0u64 {
+                    f.out.push(", ")
+                }
+                fmt_expr(args[i], mut f)
+            }
+            f.compact_depth -= 1u64
+            if expand_final {
+                f.out.push("...)")
+            } else {
+                f.out.push_byte(')')
+            }
+        },
+        .Conditional { cond, true_expr, false_expr, .. } => {
+            f.compact_depth += 1u64
+            let cond_paren: bool = cond.view() is .Conditional { .. }
+            if cond_paren { f.out.push_byte('(') }
+            fmt_expr(cond.view(), mut f)
+            if cond_paren { f.out.push_byte(')') }
+            f.out.push(" ? ")
+            fmt_expr(true_expr.view(), mut f)
+            f.out.push(" : ")
+            fmt_expr(false_expr.view(), mut f)
+            f.compact_depth -= 1u64
+        },
+        .Unary { op, expr: inner, .. } => {
+            f.out.push(op.as_str())
+            let need_paren: bool = match inner.view() {
+                .Binary { .. } | .Conditional { .. } => true,
+                .Int { value, .. } => op is .Neg && value < 0,
+                .Float { value, .. } => op is .Neg && value < 0.0,
+                _ => false,
+            }
+            if need_paren { f.out.push_byte('(') }
+            fmt_expr(inner.view(), mut f)
+            if need_paren { f.out.push_byte(')') }
+        },
+        .Binary { lhs, op, rhs, .. } => {
+            let p: u8 = op.precedence()
+            let l_paren: bool = match lhs.view() {
+                .Binary { op: lop, .. } => lop.precedence() < p,
+                .Conditional { .. } => true,
+                _ => false,
+            }
+            let r_paren: bool = match rhs.view() {
+                // Left-associative: equal precedence on RHS needs parens to preserve grouping.
+                .Binary { op: rop, .. } => rop.precedence() <= p,
+                .Conditional { .. } => true,
+                _ => false,
+            }
+            if l_paren { f.out.push_byte('(') }
+            fmt_expr(lhs.view(), mut f)
+            if l_paren { f.out.push_byte(')') }
+            f.out.push_byte(' ')
+            f.out.push(op.as_str())
+            f.out.push_byte(' ')
+            if r_paren { f.out.push_byte('(') }
+            fmt_expr(rhs.view(), mut f)
+            if r_paren { f.out.push_byte(')') }
+        },
+        .For(fb) => fmt_for_expr(fb.view(), mut f),
+    }
+}
+
+priv fn fmt_tuple(items: Vec<Expr>, mut f: FmtState) {
+    if items.is_empty() {
+        f.out.push("[]")
+        return ()
+    }
+    if f.is_compact_arrays() {
+        f.out.push_byte('[')
+        for i in 0u64..items.len() {
+            if i > 0u64 {
+                f.out.push(", ")
+            }
+            fmt_expr(items[i], mut f)
+        }
+        f.out.push_byte(']')
+        return ()
+    }
+    f.out.push("[\n")
+    f.indent_level += 1u64
+    for i in 0u64..items.len() {
+        f.write_indent(f.indent_level)
+        fmt_expr(items[i], mut f)
+        if i + 1u64 < items.len() {
+            f.out.push(",\n")
+        } else {
+            f.out.push_byte('\n')
+        }
+    }
+    f.indent_level -= 1u64
+    f.write_indent(f.indent_level)
+    f.out.push_byte(']')
+}
+
+priv fn fmt_object_key_str(key: ObjectKey, opts: FormatOptions) -> str {
+    let kf: FmtState = FmtState.new(opts)
+    kf.compact_depth = 1u64
+    match key {
+        .Ident(s) => {
+            if is_valid_object_key(s) {
+                kf.out.push(s)
+            } else {
+                fmt_quoted_string(s, mut kf.out)
+            }
+        },
+        .Expr(eb) => {
+            match eb.view() {
+                .Str { value, .. } => {
+                    if kf.opts.prefer_ident_keys && is_valid_object_key(value) {
+                        kf.out.push(value)
+                    } else {
+                        fmt_quoted_string(value, mut kf.out)
+                    }
+                },
+                .Variable { name, .. } => {
+                    // Wrap variable expression key in parens so parser keeps it an expression key.
+                    kf.out.push_byte('(')
+                    kf.out.push(name)
+                    kf.out.push_byte(')')
+                },
+                other => fmt_expr(other, mut kf),
+            }
+        },
+    }
+    move kf.out
+}
+
+priv fn fmt_object(entries: Vec<ObjectEntry>, mut f: FmtState) {
+    if entries.is_empty() {
+        f.out.push("{}")
+        return ()
+    }
+    if f.is_compact_objects() {
+        f.out.push("{ ")
+        for i in 0u64..entries.len() {
+            if i > 0u64 {
+                f.out.push(", ")
+            }
+            let kstr: str = fmt_object_key_str(entries[i].key, f.opts)
+            f.out.push(kstr)
+            f.out.push(" = ")
+            fmt_expr(entries[i].value, mut f)
+        }
+        f.out.push(" }")
+        return ()
+    }
+
+    // Pre-format keys to align `=` across multiline object entries.
+    let key_strs: Vec<str> = Vec.with_capacity(entries.len())
+    let max_klen: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let ks: str = fmt_object_key_str(entries[i].key, f.opts)
+        if !ks.contains("\n") {
+            let kw: u64 = std.text.char_count(ks)
+            if kw > max_klen {
+                max_klen = kw
+            }
+        }
+        key_strs.push(move ks)
+    }
+
+    f.out.push("{\n")
+    f.indent_level += 1u64
+    for i in 0u64..entries.len() {
+        f.write_indent(f.indent_level)
+        let ks: view str = key_strs[i]
+        f.out.push(ks)
+        if f.opts.align_equals && !ks.contains("\n") {
+            let kw: u64 = std.text.char_count(ks)
+            let pad: u64 = if max_klen > kw { max_klen - kw } else { 0u64 }
+            for _ in 0u64..pad {
+                f.out.push_byte(' ')
+            }
+        }
+        f.out.push(" = ")
+        fmt_expr(entries[i].value, mut f)
+        f.out.push_byte('\n')
+    }
+    f.indent_level -= 1u64
+    f.write_indent(f.indent_level)
+    f.out.push_byte('}')
+}
+
+priv fn fmt_for_expr(fe: ForExpr, mut f: FmtState) {
+    f.compact_depth += 1u64
+    f.out.push_byte(if fe.is_object { '{' } else { '[' })
+    f.out.push("for ")
+    if fe.key_var is .Some(kv) {
+        f.out.push(kv)
+        f.out.push(", ")
+    }
+    f.out.push(fe.value_var)
+    f.out.push(" in ")
+    fmt_expr(fe.collection.view(), mut f)
+    f.out.push(" : ")
+    if fe.key_expr is .Some(ke) {
+        fmt_expr(ke.view(), mut f)
+        f.out.push(" => ")
+    }
+    fmt_expr(fe.value_expr.view(), mut f)
+    if fe.is_object && fe.grouping {
+        f.out.push("...")
+    }
+    if fe.cond is .Some(cb) {
+        f.out.push(" if ")
+        fmt_expr(cb.view(), mut f)
+    }
+    f.out.push_byte(if fe.is_object { '}' } else { ']' })
+    f.compact_depth -= 1u64
+}
+
+// --- Template & Heredoc Formatting ---
+
+priv fn fmt_interp(expr: Expr, strip: Strip, mut f: FmtState) {
+    f.out.push(r#"${"#)
+    if strip.strip_start() {
+        f.out.push_byte('~')
+    }
+    f.compact_depth += 1u64
+    fmt_expr(expr, mut f)
+    f.compact_depth -= 1u64
+    if strip.strip_end() {
+        f.out.push_byte('~')
+    }
+    f.out.push_byte('}')
+}
+
+priv fn fmt_directive_open(strip: Strip, mut f: FmtState) {
+    f.out.push("%{")
+    if strip.strip_start() {
+        f.out.push_byte('~')
+    }
+    f.out.push_byte(' ')
+}
+
+priv fn fmt_directive_close(strip: Strip, mut f: FmtState) {
+    f.out.push_byte(' ')
+    if strip.strip_end() {
+        f.out.push_byte('~')
+    }
+    f.out.push_byte('}')
+}
+
+priv fn fmt_template_quoted(tmpl: Template, mut f: FmtState) {
+    for i in 0u64..tmpl.elements.len() {
+        match tmpl.elements[i] {
+            .Literal(lit) => fmt_escaped_string_content(lit, mut f.out),
+            .Interpolation { expr, strip, .. } => fmt_interp(expr.view(), strip, mut f),
+            .If { cond, true_body, false_body, if_strip, else_strip, endif_strip, .. } => {
+                fmt_directive_open(if_strip, mut f)
+                f.out.push("if ")
+                f.compact_depth += 1u64
+                fmt_expr(cond.view(), mut f)
+                f.compact_depth -= 1u64
+                fmt_directive_close(if_strip, mut f)
+                fmt_template_quoted(true_body, mut f)
+                if false_body is .Some(fb) {
+                    fmt_directive_open(else_strip, mut f)
+                    f.out.push("else")
+                    fmt_directive_close(else_strip, mut f)
+                    fmt_template_quoted(fb, mut f)
+                }
+                fmt_directive_open(endif_strip, mut f)
+                f.out.push("endif")
+                fmt_directive_close(endif_strip, mut f)
+            },
+            .For { key_var, value_var, collection, body, for_strip, endfor_strip, .. } => {
+                fmt_directive_open(for_strip, mut f)
+                f.out.push("for ")
+                if key_var is .Some(kv) {
+                    f.out.push(kv)
+                    f.out.push(", ")
+                }
+                f.out.push(value_var)
+                f.out.push(" in ")
+                f.compact_depth += 1u64
+                fmt_expr(collection.view(), mut f)
+                f.compact_depth -= 1u64
+                fmt_directive_close(for_strip, mut f)
+                fmt_template_quoted(body, mut f)
+                fmt_directive_open(endfor_strip, mut f)
+                f.out.push("endfor")
+                fmt_directive_close(endfor_strip, mut f)
+            },
+        }
+    }
+}
+
+priv fn fmt_template_raw(tmpl: Template, mut f: FmtState) {
+    for i in 0u64..tmpl.elements.len() {
+        match tmpl.elements[i] {
+            .Literal(lit) => f.out.push(escape_markers(lit)),
+            .Interpolation { expr, strip, .. } => fmt_interp(expr.view(), strip, mut f),
+            .If { cond, true_body, false_body, if_strip, else_strip, endif_strip, .. } => {
+                fmt_directive_open(if_strip, mut f)
+                f.out.push("if ")
+                f.compact_depth += 1u64
+                fmt_expr(cond.view(), mut f)
+                f.compact_depth -= 1u64
+                fmt_directive_close(if_strip, mut f)
+                fmt_template_raw(true_body, mut f)
+                if false_body is .Some(fb) {
+                    fmt_directive_open(else_strip, mut f)
+                    f.out.push("else")
+                    fmt_directive_close(else_strip, mut f)
+                    fmt_template_raw(fb, mut f)
+                }
+                fmt_directive_open(endif_strip, mut f)
+                f.out.push("endif")
+                fmt_directive_close(endif_strip, mut f)
+            },
+            .For { key_var, value_var, collection, body, for_strip, endfor_strip, .. } => {
+                fmt_directive_open(for_strip, mut f)
+                f.out.push("for ")
+                if key_var is .Some(kv) {
+                    f.out.push(kv)
+                    f.out.push(", ")
+                }
+                f.out.push(value_var)
+                f.out.push(" in ")
+                f.compact_depth += 1u64
+                fmt_expr(collection.view(), mut f)
+                f.compact_depth -= 1u64
+                fmt_directive_close(for_strip, mut f)
+                fmt_template_raw(body, mut f)
+                fmt_directive_open(endfor_strip, mut f)
+                f.out.push("endfor")
+                fmt_directive_close(endfor_strip, mut f)
+            },
+        }
+    }
+}
+
+priv fn fmt_template_indented_heredoc(
+    tmpl: Template,
+    pad: u64,
+    use_tab: bool,
+    mut tracker: LineStartTracker,
+    mut f: FmtState,
+) {
+    let pad_byte: u8 = if use_tab { '\t' } else { ' ' }
+    for i in 0u64..tmpl.elements.len() {
+        match tmpl.elements[i] {
+            .Literal(lit) => {
+                let escaped: str = escape_markers(lit)
+                let lines: Vec<str> = split_inclusive_lf(escaped)
+                for li in 0u64..lines.len() {
+                    let line: view str = lines[li]
+                    if line_tracker_literal(mut tracker, line) {
+                        for _ in 0u64..pad {
+                            f.out.push_byte(pad_byte)
+                        }
+                    }
+                    f.out.push(line)
+                }
+            },
+            .Interpolation { expr, strip, .. } => {
+                line_tracker_marker(mut tracker, strip)
+                fmt_interp(expr.view(), strip, mut f)
+            },
+            .If { cond, true_body, false_body, if_strip, else_strip, endif_strip, .. } => {
+                line_tracker_marker(mut tracker, if_strip)
+                fmt_directive_open(if_strip, mut f)
+                f.out.push("if ")
+                f.compact_depth += 1u64
+                fmt_expr(cond.view(), mut f)
+                f.compact_depth -= 1u64
+                fmt_directive_close(if_strip, mut f)
+                fmt_template_indented_heredoc(true_body, pad, use_tab, mut tracker, mut f)
+                if false_body is .Some(fb) {
+                    line_tracker_marker(mut tracker, else_strip)
+                    fmt_directive_open(else_strip, mut f)
+                    f.out.push("else")
+                    fmt_directive_close(else_strip, mut f)
+                    fmt_template_indented_heredoc(fb, pad, use_tab, mut tracker, mut f)
+                }
+                line_tracker_marker(mut tracker, endif_strip)
+                fmt_directive_open(endif_strip, mut f)
+                f.out.push("endif")
+                fmt_directive_close(endif_strip, mut f)
+            },
+            .For { key_var, value_var, collection, body, for_strip, endfor_strip, .. } => {
+                line_tracker_marker(mut tracker, for_strip)
+                fmt_directive_open(for_strip, mut f)
+                f.out.push("for ")
+                if key_var is .Some(kv) {
+                    f.out.push(kv)
+                    f.out.push(", ")
+                }
+                f.out.push(value_var)
+                f.out.push(" in ")
+                f.compact_depth += 1u64
+                fmt_expr(collection.view(), mut f)
+                f.compact_depth -= 1u64
+                fmt_directive_close(for_strip, mut f)
+                fmt_template_indented_heredoc(body, pad, use_tab, mut tracker, mut f)
+                line_tracker_marker(mut tracker, endfor_strip)
+                fmt_directive_open(endfor_strip, mut f)
+                f.out.push("endfor")
+                fmt_directive_close(endfor_strip, mut f)
+            },
+        }
+    }
+}
+
+priv fn fmt_heredoc(h: Heredoc, mut f: FmtState) {
+    if h.indented {
+        f.out.push("<<-")
+    } else {
+        f.out.push("<<")
+    }
+    f.out.push(h.delimiter)
+    f.out.push_byte('\n')
+
+    let before_body: u64 = f.out.len()
+    if h.indented && h.stripped_indent > 0u64 {
+        let tracker: LineStartTracker = line_tracker_new()
+        fmt_template_indented_heredoc(h.template, h.stripped_indent, h.indent_tab, mut tracker, mut f)
+    } else {
+        fmt_template_raw(h.template, mut f)
+    }
+
+    // Ensure non-empty heredoc body ends with a newline before closing delimiter.
+    if f.out.len() > before_body && !f.out.ends_with("\n") {
+        f.out.push_byte('\n')
+    }
+
+    if h.indented {
+        f.write_indent(f.indent_level)
+    }
+    f.out.push(h.delimiter)
+}

@@ -1,0 +1,72 @@
+/// High-level convenience façade for parsing, evaluating, formatting, and
+/// converting HCL2 documents to JSON.
+namespace hcl
+
+/// Error wrapper returned by combined parse + evaluate helpers.
+@derive(Eq, Show)
+pub enum HclError {
+    Parse(ParseError),
+    Eval(EvalError),
+}
+
+/// Human-readable formatting of `HclError`.
+pub fn HclError.format(e: HclError) -> str {
+    match e {
+        .Parse(pe) => pe.format(),
+        .Eval(ee) => ee.format(),
+    }
+}
+
+/// Parse an HCL2 document string and evaluate it into an HCL2 `Value.Object` using `ctx`.
+pub fn eval_str(source: str, ctx: Context) -> Value fails { HclError } {
+    let body: Body = try {
+        parse_body(source)?
+    } catch {
+        pe => fail HclError.Parse(pe),
+    }
+    try {
+        eval_body_to_value(body, ctx)?
+    } catch {
+        ee => fail HclError.Eval(ee),
+    }
+}
+
+/// Parse a standalone HCL2 expression string and evaluate it in `ctx`.
+pub fn eval_expr_str(source: str, ctx: Context) -> Value fails { HclError } {
+    let expr: Expr = try {
+        parse_expr(source)?
+    } catch {
+        pe => fail HclError.Parse(pe),
+    }
+    try {
+        eval_expr(expr, ctx)?
+    } catch {
+        ee => fail HclError.Eval(ee),
+    }
+}
+
+/// Parse a standalone HCL2 template string and render it in `ctx`.
+pub fn eval_template_str(source: str, ctx: Context) -> str fails { HclError } {
+    let tmpl: Template = try {
+        parse_template(source)?
+    } catch {
+        pe => fail HclError.Parse(pe),
+    }
+    try {
+        eval_template(tmpl, ctx)?
+    } catch {
+        ee => fail HclError.Eval(ee),
+    }
+}
+
+/// Parse and format an HCL2 document string into canonical `terraform fmt` style.
+pub fn format_str(source: str) -> str fails { ParseError } {
+    let body: Body = parse_body(source)?
+    format_body(body)
+}
+
+/// Parse an HCL2 document string, evaluate it in `ctx`, and encode the result as JSON.
+pub fn hcl_to_json_str(source: str, ctx: Context) -> str fails { HclError } {
+    let val: Value = eval_str(source, ctx)?
+    val.to_json_str()
+}

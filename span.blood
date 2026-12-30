@@ -1,0 +1,133 @@
+/// Source positions, byte spans, parser options, and structured error diagnostics for HCL2.
+namespace hcl
+
+/// Default maximum nesting depth enforced by the parser and evaluator against DoS inputs.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// Source location span in UTF-8 byte offsets `[start, end)` plus 1-based `(line, col)` of `start`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Zero/synthetic span for programmatically constructed AST nodes.
+@inline
+pub fn Span.zero() -> Span {
+    Span { start: 0u64, end: 0u64, line: 0u64, col: 0u64 }
+}
+
+/// Construct a span from explicit byte range `[start, end)` and 1-based `(line, col)`.
+@inline
+pub fn Span.new(start: u64, end: u64, line: u64, col: u64) -> Span {
+    Span { start, end, line, col }
+}
+
+/// Merge two spans from `a.start` (preserving `a`'s line and column) through `b.end`.
+@inline
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let end: u64 = if b.end >= a.end { b.end } else { a.end }
+    Span { start: a.start, end, line: a.line, col: a.col }
+}
+
+/// Byte length of the span (`0` if `end <= start`).
+@inline
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Format span position as `"line:col"`.
+pub fn Span.pos_str(s: Span) -> str {
+    "${s.line}:${s.col}"
+}
+
+/// Classification of lexical and syntactic errors produced by the HCL2 lexer and parser.
+@derive(Copy, Eq, Show)
+pub enum ParseErrorKind {
+    UnexpectedEof,
+    UnexpectedChar,
+    UnexpectedToken,
+    UnterminatedComment,
+    UnterminatedString,
+    UnterminatedHeredoc,
+    InvalidHeredoc,
+    InvalidEscape,
+    InvalidUnicodeEscape,
+    InvalidNumber,
+    DuplicateAttribute,
+    InvalidTemplateDirective,
+    DepthLimitExceeded,
+    TrailingTokens,
+}
+
+/// Structured error returned by HCL2 lexing and parsing.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub kind: ParseErrorKind,
+    pub span: Span,
+    pub message: str,
+}
+
+/// Construct a `ParseError`.
+pub fn ParseError.new(kind: ParseErrorKind, span: Span, message: str) -> ParseError {
+    ParseError { kind, span, message: message.clone() }
+}
+
+/// Human-readable error formatting (`"HCL parse error at line:col: message"`).
+pub fn ParseError.format(e: ParseError) -> str {
+    "HCL parse error at ${e.span.line}:${e.span.col}: ${e.message}"
+}
+
+/// Classification of runtime evaluation errors.
+@derive(Copy, Eq, Show)
+pub enum EvalErrorKind {
+    UndefinedVar,
+    UndefinedFunc,
+    TypeMismatch,
+    IndexOutOfBounds,
+    NoSuchKey,
+    DuplicateKey,
+    InvalidUnaryOp,
+    InvalidBinaryOp,
+    DivisionByZero,
+    Overflow,
+    FuncError,
+    InvalidJson,
+    DepthLimitExceeded,
+}
+
+/// Structured error returned by HCL2 evaluation.
+@derive(Eq, Show)
+pub struct EvalError {
+    pub kind: EvalErrorKind,
+    pub span: Span,
+    pub message: str,
+}
+
+/// Construct an `EvalError`.
+pub fn EvalError.new(kind: EvalErrorKind, span: Span, message: str) -> EvalError {
+    EvalError { kind, span, message: message.clone() }
+}
+
+/// Human-readable evaluation error formatting.
+pub fn EvalError.format(e: EvalError) -> str {
+    if e.span.line > 0u64 {
+        "HCL eval error at ${e.span.line}:${e.span.col}: ${e.message}"
+    } else {
+        "HCL eval error: ${e.message}"
+    }
+}
+
+/// Parser safety limits for untrusted inputs.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    pub max_depth: u64 = MAX_DEPTH,
+}
+
+/// Default parser options (`max_depth = 128`).
+@inline
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions { max_depth: MAX_DEPTH }
+}

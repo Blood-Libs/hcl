@@ -1,0 +1,11 @@
+/// `hcl`: pure-Blood HCL2 (HashiCorp Configuration Language — Terraform / OpenTofu /
+/// Vault / Nomad / Packer) lexer, parser, typed AST, expression & template evaluator
+/// with built-in functions, JSON interoperability, and canonical formatter.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "hcl"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

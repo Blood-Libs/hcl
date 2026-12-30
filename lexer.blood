@@ -1,0 +1,884 @@
+/// Stateful single-pass HCL2 lexer with full source spans, Unicode identifiers,
+/// comments (`#`, `//`, `/* ... */`), strict escape sequences, heredocs (`<<` / `<<-`),
+/// and nested template interpolation (`${...}`) / directive (`%{...}`) modes.
+namespace hcl
+
+/// Lexer mode stack frame.
+priv enum LexMode {
+    Expr { brace_depth: u64, is_template_seq: bool },
+    QuotedTemplate,
+    HeredocTemplate { delim: str, at_line_start: bool },
+    RawTemplate,
+}
+
+/// Internal lexer cursor tracking byte offset, 1-based line/column, and mode stack.
+priv struct LexerState {
+    priv pos: u64,
+    priv line: u64,
+    priv col: u64,
+    priv modes: Vec<LexMode>,
+    priv max_depth: u64,
+}
+
+priv fn LexerState.new(move mode: LexMode, max_depth: u64) -> LexerState {
+    let modes: Vec<LexMode> = Vec.with_capacity(8u64)
+    modes.push(move mode)
+    LexerState {
+        pos: 0u64,
+        line: 1u64,
+        col: 1u64,
+        modes,
+        max_depth,
+    }
+}
+
+/// Tokenize an HCL2 configuration body or expression into tokens ending with `TokenKind.Eof`.
+pub fn lex(source: str) -> Vec<Token> fails { ParseError } {
+    lex_with_options(source, ParseOptions.default())?
+}
+
+/// Tokenize an HCL2 configuration body or expression with explicit safety limits.
+pub fn lex_with_options(source: str, options: ParseOptions) -> Vec<Token> fails { ParseError } {
+    let st: LexerState = LexerState.new(
+        LexMode.Expr { brace_depth: 0u64, is_template_seq: false },
+        options.max_depth,
+    )
+    lex_loop(source, mut st)?
+}
+
+/// Tokenize a standalone raw HCL2 template string (as passed to `parse_template`).
+pub fn lex_template(source: str) -> Vec<Token> fails { ParseError } {
+    lex_template_with_options(source, ParseOptions.default())?
+}
+
+/// Tokenize a standalone raw HCL2 template string with explicit safety limits.
+pub fn lex_template_with_options(source: str, options: ParseOptions) -> Vec<Token> fails { ParseError } {
+    let st: LexerState = LexerState.new(LexMode.RawTemplate, options.max_depth)
+    lex_loop(source, mut st)?
+}
+
+priv fn lex_loop(source: str, mut st: LexerState) -> Vec<Token> fails { ParseError } {
+    let tokens: Vec<Token> = Vec.with_capacity(source.len() / 4u64 + 8u64)
+    let n: u64 = source.len()
+    while true {
+        let mode_idx: u64 = st.modes.len() - 1u64
+        let is_expr: bool = match st.modes[mode_idx] {
+            .Expr { .. } => true,
+            _ => false,
+        }
+        if is_expr {
+            let tok: Token = lex_expr_token(source, n, mut st)?
+            let is_eof: bool = tok.kind is .Eof
+            tokens.push(move tok)
+            if is_eof {
+                break
+            }
+        } else {
+            let is_quoted: bool = match st.modes[mode_idx] {
+                .QuotedTemplate => true,
+                _ => false,
+            }
+            if is_quoted {
+                let tok: Token = lex_quoted_token(source, n, mut st)?
+                tokens.push(move tok)
+            } else {
+                let is_raw: bool = match st.modes[mode_idx] {
+                    .RawTemplate => true,
+                    _ => false,
+                }
+                if is_raw {
+                    let tok: Token = lex_raw_template_token(source, n, mut st)?
+                    let is_eof: bool = tok.kind is .Eof
+                    tokens.push(move tok)
+                    if is_eof {
+                        break
+                    }
+                } else {
+                    let tok: Token = lex_heredoc_token(source, n, mut st)?
+                    tokens.push(move tok)
+                }
+            }
+        }
+    }
+    move tokens
+}
+
+/// Push a new lexer mode while enforcing the nesting depth bound.
+priv fn push_mode(mut st: LexerState, move mode: LexMode, span: Span) fails { ParseError } {
+    // Allow slight headroom for top-level Expr frame plus nested template frames.
+    if st.modes.len() > st.max_depth + 4u64 {
+        fail ParseError.new(.DepthLimitExceeded, span, "maximum template nesting depth exceeded")
+    }
+    st.modes.push(move mode)
+}
+
+/// Advance `st` by one ASCII byte (`b != '\n'`).
+@inline
+priv fn advance_ascii(mut st: LexerState) {
+    st.pos += 1u64
+    st.col += 1u64
+}
+
+/// Advance `st` over `\n` or `\r\n`, returning `true` if a newline was consumed.
+@inline
+priv fn consume_newline(bs: [u8], n: u64, mut st: LexerState) -> bool {
+    if st.pos >= n {
+        return false
+    }
+    let b: u8 = bs[st.pos]
+    if b == '\n' {
+        st.pos += 1u64
+        st.line += 1u64
+        st.col = 1u64
+        true
+    } else if b == '\r' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '\n' {
+        st.pos += 2u64
+        st.line += 1u64
+        st.col = 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Skip horizontal whitespace (`' '`, `'\t'`, stray `'\r'`) and comments (`#`, `//`, `/* ... */`)
+/// in expression mode. Line endings `\n` / `\r\n` are NOT skipped because HCL2 uses them
+/// as statement/attribute terminators.
+priv fn skip_trivia_expr(source: str, bs: [u8], n: u64, mut st: LexerState) fails { ParseError } {
+    while st.pos < n {
+        let b: u8 = bs[st.pos]
+        if b == ' ' || b == '\t' {
+            advance_ascii(mut st)
+            continue
+        }
+        if b == '\r' {
+            if st.pos + 1u64 < n && bs[st.pos + 1u64] == '\n' {
+                break
+            }
+            advance_ascii(mut st)
+            continue
+        }
+        if b == '#' {
+            // Line comment up to (not including) newline or EOF.
+            advance_ascii(mut st)
+            while st.pos < n {
+                let c: u8 = bs[st.pos]
+                if c == '\n' || (c == '\r' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '\n') {
+                    break
+                }
+                let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+                st.pos += d.len
+                st.col += 1u64
+            }
+            continue
+        }
+        if b == '/' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '/' {
+            st.pos += 2u64
+            st.col += 2u64
+            while st.pos < n {
+                let c: u8 = bs[st.pos]
+                if c == '\n' || (c == '\r' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '\n') {
+                    break
+                }
+                let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+                st.pos += d.len
+                st.col += 1u64
+            }
+            continue
+        }
+        if b == '/' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '*' {
+            let start_pos: u64 = st.pos
+            let start_line: u64 = st.line
+            let start_col: u64 = st.col
+            st.pos += 2u64
+            st.col += 2u64
+            let closed: bool = false
+            while st.pos < n {
+                if bs[st.pos] == '*' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '/' {
+                    st.pos += 2u64
+                    st.col += 2u64
+                    closed = true
+                    break
+                }
+                if consume_newline(bs, n, mut st) {
+                    continue
+                }
+                let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+                st.pos += d.len
+                st.col += 1u64
+            }
+            if !closed {
+                fail ParseError.new(
+                    .UnterminatedComment,
+                    Span.new(start_pos, st.pos, start_line, start_col),
+                    "unterminated block comment",
+                )
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn make_tok(kind: TokenKind, start: u64, end: u64, line: u64, col: u64, move text: str) -> Token {
+    Token { kind, span: Span.new(start, end, line, col), text: move text }
+}
+
+priv fn lex_expr_token(source: str, n: u64, mut st: LexerState) -> Token fails { ParseError } {
+    let bs: [u8] = source
+    skip_trivia_expr(source, bs, n, mut st)?
+
+    let start: u64 = st.pos
+    let line: u64 = st.line
+    let col: u64 = st.col
+
+    let top_idx: u64 = st.modes.len() - 1u64
+    let (brace_depth, is_template_seq): (u64, bool) = match st.modes[top_idx] {
+        .Expr { brace_depth, is_template_seq } => (brace_depth, is_template_seq),
+        _ => (0u64, false),
+    }
+
+    if st.pos >= n {
+        if is_template_seq {
+            fail ParseError.new(
+                .UnexpectedEof,
+                Span.new(start, start, line, col),
+                "unterminated template interpolation or directive",
+            )
+        }
+        return make_tok(.Eof, start, start, line, col, "")
+    }
+
+    // Newline token
+    if consume_newline(bs, n, mut st) {
+        return make_tok(.Newline, start, st.pos, line, col, "")
+    }
+
+    let b: u8 = bs[st.pos]
+
+    // Quoted string / template start
+    if b == '"' {
+        advance_ascii(mut st)
+        let sp: Span = Span.new(start, st.pos, line, col)
+        push_mode(mut st, LexMode.QuotedTemplate, sp)?
+        return make_tok(.OQuote, start, st.pos, line, col, "\"")
+    }
+
+    // Braces and template sequence end
+    if b == '{' {
+        advance_ascii(mut st)
+        st.modes[top_idx] = LexMode.Expr { brace_depth: brace_depth + 1u64, is_template_seq }
+        return make_tok(.OBrace, start, st.pos, line, col, "{")
+    }
+    if b == '}' {
+        advance_ascii(mut st)
+        if brace_depth > 0u64 {
+            st.modes[top_idx] = LexMode.Expr { brace_depth: brace_depth - 1u64, is_template_seq }
+            return make_tok(.CBrace, start, st.pos, line, col, "}")
+        }
+        if is_template_seq {
+            let _ = st.modes.pop() catch { NotFound {} => LexMode.RawTemplate }
+            return make_tok(.TemplateSeqEnd, start, st.pos, line, col, "}")
+        }
+        return make_tok(.CBrace, start, st.pos, line, col, "}")
+    }
+    if b == '~' {
+        if is_template_seq && brace_depth == 0u64 && st.pos + 1u64 < n && bs[st.pos + 1u64] == '}' {
+            st.pos += 2u64
+            st.col += 2u64
+            let _ = st.modes.pop() catch { NotFound {} => LexMode.RawTemplate }
+            return make_tok(.TemplateSeqEndStrip, start, st.pos, line, col, "~}")
+        }
+        fail ParseError.new(
+            .UnexpectedChar,
+            Span.new(start, start + 1u64, line, col),
+            "unexpected character `~`",
+        )
+    }
+
+    // Delimiters & punctuation
+    if b == '[' { advance_ascii(mut st); return make_tok(.OBrack, start, st.pos, line, col, "[") }
+    if b == ']' { advance_ascii(mut st); return make_tok(.CBrack, start, st.pos, line, col, "]") }
+    if b == '(' { advance_ascii(mut st); return make_tok(.OParen, start, st.pos, line, col, "(") }
+    if b == ')' { advance_ascii(mut st); return make_tok(.CParen, start, st.pos, line, col, ")") }
+    if b == ',' { advance_ascii(mut st); return make_tok(.Comma, start, st.pos, line, col, ",") }
+    if b == '?' { advance_ascii(mut st); return make_tok(.Question, start, st.pos, line, col, "?") }
+    if b == '+' { advance_ascii(mut st); return make_tok(.Plus, start, st.pos, line, col, "+") }
+    if b == '-' { advance_ascii(mut st); return make_tok(.Minus, start, st.pos, line, col, "-") }
+    if b == '*' { advance_ascii(mut st); return make_tok(.Star, start, st.pos, line, col, "*") }
+    if b == '/' { advance_ascii(mut st); return make_tok(.Slash, start, st.pos, line, col, "/") }
+    if b == '%' { advance_ascii(mut st); return make_tok(.Percent, start, st.pos, line, col, "%") }
+
+    if b == ':' {
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == ':' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.DoubleColon, start, st.pos, line, col, "::")
+        }
+        advance_ascii(mut st)
+        return make_tok(.Colon, start, st.pos, line, col, ":")
+    }
+    if b == '.' {
+        if st.pos + 2u64 < n && bs[st.pos + 1u64] == '.' && bs[st.pos + 2u64] == '.' {
+            st.pos += 3u64
+            st.col += 3u64
+            return make_tok(.Ellipsis, start, st.pos, line, col, "...")
+        }
+        advance_ascii(mut st)
+        return make_tok(.Dot, start, st.pos, line, col, ".")
+    }
+    if b == '=' {
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '=' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.EqualOp, start, st.pos, line, col, "==")
+        }
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '>' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.FatArrow, start, st.pos, line, col, "=>")
+        }
+        advance_ascii(mut st)
+        return make_tok(.Equal, start, st.pos, line, col, "=")
+    }
+    if b == '!' {
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '=' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.NotEqual, start, st.pos, line, col, "!=")
+        }
+        advance_ascii(mut st)
+        return make_tok(.Bang, start, st.pos, line, col, "!")
+    }
+    if b == '>' {
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '=' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.GreaterThanEq, start, st.pos, line, col, ">=")
+        }
+        advance_ascii(mut st)
+        return make_tok(.GreaterThan, start, st.pos, line, col, ">")
+    }
+    if b == '<' {
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '=' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.LessThanEq, start, st.pos, line, col, "<=")
+        }
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '<' {
+            return lex_heredoc_open(source, bs, n, mut st)?
+        }
+        advance_ascii(mut st)
+        return make_tok(.LessThan, start, st.pos, line, col, "<")
+    }
+    if b == '&' {
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '&' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.And, start, st.pos, line, col, "&&")
+        }
+        fail ParseError.new(
+            .UnexpectedChar,
+            Span.new(start, start + 1u64, line, col),
+            "unexpected `&`; expected `&&`",
+        )
+    }
+    if b == '|' {
+        if st.pos + 1u64 < n && bs[st.pos + 1u64] == '|' {
+            st.pos += 2u64
+            st.col += 2u64
+            return make_tok(.Or, start, st.pos, line, col, "||")
+        }
+        fail ParseError.new(
+            .UnexpectedChar,
+            Span.new(start, start + 1u64, line, col),
+            "unexpected `|`; expected `||`",
+        )
+    }
+
+    // Numbers
+    if b >= '0' && b <= '9' {
+        return lex_number(source, bs, n, mut st)?
+    }
+
+    // Identifiers (ASCII or Unicode)
+    let first: std.text.Decoded = std.text.decode_char(source, st.pos)
+    if is_id_start(first.c) {
+        st.pos += first.len
+        st.col += 1u64
+        while st.pos < n {
+            let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+            if !is_id_continue(d.c) {
+                break
+            }
+            st.pos += d.len
+            st.col += 1u64
+        }
+        let lexeme: str = source[start..st.pos].clone()
+        return make_tok(.Ident, start, st.pos, line, col, move lexeme)
+    }
+
+    fail ParseError.new(
+        .UnexpectedChar,
+        Span.new(start, start + first.len, line, col),
+        "unexpected character in HCL input",
+    )
+}
+
+priv fn lex_number(source: str, bs: [u8], n: u64, mut st: LexerState) -> Token fails { ParseError } {
+    let start: u64 = st.pos
+    let line: u64 = st.line
+    let col: u64 = st.col
+
+    while st.pos < n && bs[st.pos] >= '0' && bs[st.pos] <= '9' {
+        advance_ascii(mut st)
+    }
+
+    // Fractional part only when `.` is followed by an ASCII digit.
+    if st.pos + 1u64 < n && bs[st.pos] == '.' && bs[st.pos + 1u64] >= '0' && bs[st.pos + 1u64] <= '9' {
+        advance_ascii(mut st)
+        while st.pos < n && bs[st.pos] >= '0' && bs[st.pos] <= '9' {
+            advance_ascii(mut st)
+        }
+    }
+
+    // Optional exponent (`e` / `E` with optional `+`/`-` and required digits).
+    if st.pos < n && (bs[st.pos] == 'e' || bs[st.pos] == 'E') {
+        advance_ascii(mut st)
+        if st.pos < n && (bs[st.pos] == '+' || bs[st.pos] == '-') {
+            advance_ascii(mut st)
+        }
+        let exp_start: u64 = st.pos
+        while st.pos < n && bs[st.pos] >= '0' && bs[st.pos] <= '9' {
+            advance_ascii(mut st)
+        }
+        if st.pos == exp_start {
+            fail ParseError.new(
+                .InvalidNumber,
+                Span.new(start, st.pos, line, col),
+                "expected digit in number exponent",
+            )
+        }
+    }
+
+    let lexeme: str = source[start..st.pos].clone()
+    make_tok(.NumberLit, start, st.pos, line, col, move lexeme)
+}
+
+priv fn lex_heredoc_open(source: str, bs: [u8], n: u64, mut st: LexerState) -> Token fails { ParseError } {
+    let start: u64 = st.pos
+    let line: u64 = st.line
+    let col: u64 = st.col
+
+    st.pos += 2u64
+    st.col += 2u64
+    let indented: bool = false
+    if st.pos < n && bs[st.pos] == '-' {
+        indented = true
+        advance_ascii(mut st)
+    }
+
+    if st.pos >= n {
+        fail ParseError.new(
+            .InvalidHeredoc,
+            Span.new(start, st.pos, line, col),
+            "expected heredoc delimiter identifier",
+        )
+    }
+    let delim_start: u64 = st.pos
+    let first: std.text.Decoded = std.text.decode_char(source, st.pos)
+    if !is_id_start(first.c) {
+        fail ParseError.new(
+            .InvalidHeredoc,
+            Span.new(start, st.pos + first.len, line, col),
+            "expected heredoc delimiter identifier",
+        )
+    }
+    st.pos += first.len
+    st.col += 1u64
+    while st.pos < n {
+        let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+        if !is_id_continue(d.c) {
+            break
+        }
+        st.pos += d.len
+        st.col += 1u64
+    }
+    let delim: str = source[delim_start..st.pos].clone()
+
+    // HCL2 requires an immediate newline (`\n` or `\r\n`) right after the heredoc opening marker.
+    if !consume_newline(bs, n, mut st) {
+        fail ParseError.new(
+            .InvalidHeredoc,
+            Span.new(st.pos, st.pos, st.line, st.col),
+            "expected newline immediately after heredoc delimiter",
+        )
+    }
+
+    let sp: Span = Span.new(start, st.pos, line, col)
+    push_mode(mut st, LexMode.HeredocTemplate { delim: delim.clone(), at_line_start: true }, sp)?
+    let kind: TokenKind = if indented { TokenKind.OHeredocIndent } else { TokenKind.OHeredoc }
+    make_tok(kind, start, st.pos, line, col, move delim)
+}
+
+/// Decode hex digit to 0..=15, or return `.None`.
+@inline
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Parse an exact `digits`-wide hex Unicode escape (`\uXXXX` or `\UXXXXXXXX`).
+priv fn lex_unicode_escape(bs: [u8], n: u64, mut st: LexerState, digits: u64, esc_start: u64, esc_line: u64, esc_col: u64) -> u32 fails { ParseError } {
+    if st.pos + digits > n {
+        fail ParseError.new(
+            .InvalidUnicodeEscape,
+            Span.new(esc_start, n, esc_line, esc_col),
+            "incomplete unicode escape sequence",
+        )
+    }
+    let val: u32 = 0u32
+    for _ in 0u64..digits {
+        let .Some(d) = hex_val(bs[st.pos]) else {
+            fail ParseError.new(
+                .InvalidUnicodeEscape,
+                Span.new(esc_start, st.pos + 1u64, esc_line, esc_col),
+                "invalid hex digit in unicode escape sequence",
+            )
+        }
+        val = (val << 4u32) | d
+        advance_ascii(mut st)
+    }
+    if val > 0x10FFFFu32 || (val >= 0xD800u32 && val <= 0xDFFFu32) {
+        fail ParseError.new(
+            .InvalidUnicodeEscape,
+            Span.new(esc_start, st.pos, esc_line, esc_col),
+            "unicode escape is not a valid scalar value",
+        )
+    }
+    val
+}
+
+/// Check for `${` / `${~` / `%{` / `%{~` template control introducers at `st.pos`.
+/// Note: escaped markers `$${` and `%%{` are NOT control introducers.
+priv fn try_lex_template_intro(bs: [u8], n: u64, mut st: LexerState) -> Option<Token> fails { ParseError } {
+    if st.pos + 1u64 >= n {
+        return .None
+    }
+    let b0: u8 = bs[st.pos]
+    let b1: u8 = bs[st.pos + 1u64]
+    if (b0 == '$' || b0 == '%') && b1 == '{' {
+        let start: u64 = st.pos
+        let line: u64 = st.line
+        let col: u64 = st.col
+        let strip: bool = st.pos + 2u64 < n && bs[st.pos + 2u64] == '~'
+        let width: u64 = if strip { 3u64 } else { 2u64 }
+        st.pos += width
+        st.col += width
+        let sp: Span = Span.new(start, st.pos, line, col)
+        // Mark outer heredoc frame (if any) as no longer at line start.
+        let top_idx: u64 = st.modes.len() - 1u64
+        match st.modes[top_idx] {
+            .HeredocTemplate { delim, .. } => {
+                let d_copy: str = delim.clone()
+                st.modes[top_idx] = LexMode.HeredocTemplate { delim: move d_copy, at_line_start: false }
+            },
+            _ => {},
+        }
+        push_mode(mut st, LexMode.Expr { brace_depth: 0u64, is_template_seq: true }, sp)?
+        let kind: TokenKind = if b0 == '$' {
+            if strip { TokenKind.TemplateInterpStrip } else { TokenKind.TemplateInterp }
+        } else {
+            if strip { TokenKind.TemplateControlStrip } else { TokenKind.TemplateControl }
+        }
+        return .Some(make_tok(kind, start, st.pos, line, col, ""))
+    }
+    .None
+}
+
+priv fn lex_quoted_token(source: str, n: u64, mut st: LexerState) -> Token fails { ParseError } {
+    let bs: [u8] = source
+    let start: u64 = st.pos
+    let line: u64 = st.line
+    let col: u64 = st.col
+
+    if st.pos >= n {
+        fail ParseError.new(
+            .UnterminatedString,
+            Span.new(start, start, line, col),
+            "unterminated quoted string",
+        )
+    }
+
+    if bs[st.pos] == '"' {
+        advance_ascii(mut st)
+        let _ = st.modes.pop() catch { NotFound {} => LexMode.RawTemplate }
+        return make_tok(.CQuote, start, st.pos, line, col, "\"")
+    }
+
+    if try_lex_template_intro(bs, n, mut st)? is .Some(tok) {
+        return move tok
+    }
+
+    let out: str = std.text.with_capacity(16u64)
+    while st.pos < n {
+        let b: u8 = bs[st.pos]
+        if b == '"' {
+            break
+        }
+        if b == '\n' || b == '\r' {
+            fail ParseError.new(
+                .UnterminatedString,
+                Span.new(st.pos, st.pos + 1u64, st.line, st.col),
+                "unescaped newline in quoted string",
+            )
+        }
+        if (b == '$' || b == '%') {
+            if st.pos + 2u64 < n && bs[st.pos + 1u64] == b && bs[st.pos + 2u64] == '{' {
+                out.push_byte(b)
+                out.push_byte('{')
+                st.pos += 3u64
+                st.col += 3u64
+                continue
+            }
+            if st.pos + 1u64 < n && bs[st.pos + 1u64] == '{' {
+                break
+            }
+        }
+        if b == '\\' {
+            let esc_start: u64 = st.pos
+            let esc_line: u64 = st.line
+            let esc_col: u64 = st.col
+            advance_ascii(mut st)
+            if st.pos >= n {
+                fail ParseError.new(
+                    .InvalidEscape,
+                    Span.new(esc_start, st.pos, esc_line, esc_col),
+                    "unterminated escape sequence in quoted string",
+                )
+            }
+            let e: u8 = bs[st.pos]
+            if e == 'n' {
+                advance_ascii(mut st)
+                out.push_byte('\n')
+            } else if e == 'r' {
+                advance_ascii(mut st)
+                out.push_byte('\r')
+            } else if e == 't' {
+                advance_ascii(mut st)
+                out.push_byte('\t')
+            } else if e == '"' {
+                advance_ascii(mut st)
+                out.push_byte('"')
+            } else if e == '\\' {
+                advance_ascii(mut st)
+                out.push_byte('\\')
+            } else if e == 'u' {
+                advance_ascii(mut st)
+                let cp: u32 = lex_unicode_escape(bs, n, mut st, 4u64, esc_start, esc_line, esc_col)?
+                out.push_scalar(cp)
+            } else if e == 'U' {
+                advance_ascii(mut st)
+                let cp: u32 = lex_unicode_escape(bs, n, mut st, 8u64, esc_start, esc_line, esc_col)?
+                out.push_scalar(cp)
+            } else {
+                fail ParseError.new(
+                    .InvalidEscape,
+                    Span.new(esc_start, st.pos + 1u64, esc_line, esc_col),
+                    "invalid escape sequence in quoted string",
+                )
+            }
+            continue
+        }
+        let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+        out.push(source[st.pos..st.pos + d.len])
+        st.pos += d.len
+        st.col += 1u64
+    }
+
+    make_tok(.QuotedLit, start, st.pos, line, col, move out)
+}
+
+/// Checks if `source` starting at `at` (a line start) matches a closing heredoc delimiter
+/// `[ \t]* <delim>` not followed by `is_id_continue`, and followed only by optional spaces/tabs
+/// then line end / EOF / comment / closing punctuation.
+/// Returns `.Some(end_of_delim_offset)` when matched.
+priv fn match_heredoc_close(source: str, bs: [u8], n: u64, at: u64, delim: str) -> Option<u64> {
+    let i: u64 = at
+    while i < n && (bs[i] == ' ' || bs[i] == '\t') {
+        i += 1u64
+    }
+    let dlen: u64 = delim.len()
+    if i + dlen > n {
+        return .None
+    }
+    if !std.text.matches_at(source, i, delim) {
+        return .None
+    }
+    let after: u64 = i + dlen
+    if after < n {
+        let next_ch: std.text.Decoded = std.text.decode_char(source, after)
+        if is_id_continue(next_ch.c) {
+            return .None
+        }
+        // Scan trailing horizontal whitespace to ensure delimiter stands alone (or before comment/bracket).
+        let k: u64 = after
+        while k < n && (bs[k] == ' ' || bs[k] == '\t') {
+            k += 1u64
+        }
+        if k < n {
+            let c: u8 = bs[k]
+            if c != '\n' && c != '\r' && c != '#' && c != '/' && c != ',' && c != ')' && c != ']' && c != '}' {
+                return .None
+            }
+        }
+    }
+    .Some(after)
+}
+
+priv fn lex_heredoc_token(source: str, n: u64, mut st: LexerState) -> Token fails { ParseError } {
+    let bs: [u8] = source
+    let start: u64 = st.pos
+    let line: u64 = st.line
+    let col: u64 = st.col
+
+    let top_idx: u64 = st.modes.len() - 1u64
+    let (delim, at_line_start): (str, bool) = match st.modes[top_idx] {
+        .HeredocTemplate { delim, at_line_start } => (delim.clone(), at_line_start),
+        _ => ("", false),
+    }
+
+    if st.pos >= n {
+        fail ParseError.new(
+            .UnterminatedHeredoc,
+            Span.new(start, start, line, col),
+            "unterminated heredoc; expected closing delimiter `$delim`",
+        )
+    }
+
+    if at_line_start {
+        if match_heredoc_close(source, bs, n, st.pos, delim) is .Some(end_pos) {
+            // Advance col across ASCII spaces/tabs + delimiter chars
+            let scan: u64 = st.pos
+            while scan < end_pos {
+                let d: std.text.Decoded = std.text.decode_char(source, scan)
+                scan += d.len
+                st.col += 1u64
+            }
+            st.pos = end_pos
+            let _ = st.modes.pop() catch { NotFound {} => LexMode.RawTemplate }
+            return make_tok(.CHeredoc, start, st.pos, line, col, move delim)
+        }
+    }
+
+    if try_lex_template_intro(bs, n, mut st)? is .Some(tok) {
+        return move tok
+    }
+
+    let out: str = std.text.with_capacity(32u64)
+    let cur_line_start: bool = at_line_start
+    while st.pos < n {
+        if cur_line_start {
+            if match_heredoc_close(source, bs, n, st.pos, delim) is .Some(_) {
+                break
+            }
+        }
+        let b: u8 = bs[st.pos]
+        if (b == '$' || b == '%') {
+            if st.pos + 2u64 < n && bs[st.pos + 1u64] == b && bs[st.pos + 2u64] == '{' {
+                out.push_byte(b)
+                out.push_byte('{')
+                st.pos += 3u64
+                st.col += 3u64
+                cur_line_start = false
+                continue
+            }
+            if st.pos + 1u64 < n && bs[st.pos + 1u64] == '{' {
+                break
+            }
+        }
+        if b == '\n' {
+            out.push_byte('\n')
+            st.pos += 1u64
+            st.line += 1u64
+            st.col = 1u64
+            cur_line_start = true
+            continue
+        }
+        if b == '\r' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '\n' {
+            out.push("\r\n")
+            st.pos += 2u64
+            st.line += 1u64
+            st.col = 1u64
+            cur_line_start = true
+            continue
+        }
+        let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+        out.push(source[st.pos..st.pos + d.len])
+        st.pos += d.len
+        st.col += 1u64
+        cur_line_start = false
+    }
+
+    st.modes[top_idx] = LexMode.HeredocTemplate { delim: move delim, at_line_start: cur_line_start }
+    make_tok(.TemplateLit, start, st.pos, line, col, move out)
+}
+
+priv fn lex_raw_template_token(source: str, n: u64, mut st: LexerState) -> Token fails { ParseError } {
+    let bs: [u8] = source
+    let start: u64 = st.pos
+    let line: u64 = st.line
+    let col: u64 = st.col
+
+    if st.pos >= n {
+        return make_tok(.Eof, start, start, line, col, "")
+    }
+
+    if try_lex_template_intro(bs, n, mut st)? is .Some(tok) {
+        return move tok
+    }
+
+    let out: str = std.text.with_capacity(32u64)
+    while st.pos < n {
+        let b: u8 = bs[st.pos]
+        if (b == '$' || b == '%') {
+            if st.pos + 2u64 < n && bs[st.pos + 1u64] == b && bs[st.pos + 2u64] == '{' {
+                out.push_byte(b)
+                out.push_byte('{')
+                st.pos += 3u64
+                st.col += 3u64
+                continue
+            }
+            if st.pos + 1u64 < n && bs[st.pos + 1u64] == '{' {
+                break
+            }
+        }
+        if b == '\n' {
+            out.push_byte('\n')
+            st.pos += 1u64
+            st.line += 1u64
+            st.col = 1u64
+            continue
+        }
+        if b == '\r' && st.pos + 1u64 < n && bs[st.pos + 1u64] == '\n' {
+            out.push("\r\n")
+            st.pos += 2u64
+            st.line += 1u64
+            st.col = 1u64
+            continue
+        }
+        let d: std.text.Decoded = std.text.decode_char(source, st.pos)
+        out.push(source[st.pos..st.pos + d.len])
+        st.pos += d.len
+        st.col += 1u64
+    }
+
+    make_tok(.TemplateLit, start, st.pos, line, col, move out)
+}

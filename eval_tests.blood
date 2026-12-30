@@ -1,0 +1,394 @@
+/// Comprehensive HCL2 evaluator tests covering operators, traversals, splats,
+/// `for` comprehensions, templates, indented heredocs, strip markers, 35+ built-in
+/// functions, custom callbacks, `eval_body`, and JSON interoperability.
+namespace hcl
+
+priv fn eval_e(src: str, ctx: Context) -> Value fails { HclError } {
+    eval_expr_str(src, ctx)?
+}
+
+test "eval arithmetic comparisons logic and conditionals" {
+    let ctx: Context = Context.new()
+
+    // Exact arithmetic including HCL2 floating division (upstream eval.rs & operators.hcl)
+    assert eval_e("(1 / 2) * (3 + 4 / 5)", ctx)? == Value.Float(1.9)
+    assert eval_e("1 + 1 * 2 / 4", ctx)? == Value.Float(1.5)
+    assert eval_e("(1 + 1) * 2 / 4", ctx)? == Value.Int(1)
+    assert eval_e("(1 + 1 * 2) / 4", ctx)? == Value.Float(0.75)
+    assert eval_e("2 + 3.5", ctx)? == Value.Float(5.5)
+    assert eval_e("3.5 - 2", ctx)? == Value.Float(1.5)
+    assert eval_e("2 - 3.5", ctx)? == Value.Float(-1.5)
+    assert eval_e("2 * 4.5", ctx)? == Value.Int(9)
+    assert eval_e("1 / 10", ctx)? == Value.Float(0.1)
+    assert eval_e("11 % 5", ctx)? == Value.Int(1)
+    assert eval_e("-(-42)", ctx)? == Value.Int(42)
+
+    // Equality, type mismatch, and left-associative chained comparisons
+    assert eval_e("\"a\" == \"a\"", ctx)? == Value.Bool(true)
+    assert eval_e("\"a\" == \"b\"", ctx)? == Value.Bool(false)
+    assert eval_e("\"1\" == 1", ctx)? == Value.Bool(false)
+    assert eval_e("\"true\" == true", ctx)? == Value.Bool(false)
+    assert eval_e("1 == 1.0", ctx)? == Value.Bool(true)
+    assert eval_e("1 == 1 == true", ctx)? == Value.Bool(true)
+    assert eval_e("1 == 2 == false", ctx)? == Value.Bool(true)
+    assert eval_e("1 != 1 != true", ctx)? == Value.Bool(true)
+    assert eval_e("1 < 2 == 3 > 4", ctx)? == Value.Bool(false)
+
+    // `(1 < 2) < 3` compares bool with number -> InvalidBinaryOp
+    let chained_err: bool = try {
+        let _ = eval_e("1 < 2 < 3", ctx)?
+        false
+    } catch {
+        HclError.Eval(e) => e.kind is .InvalidBinaryOp,
+        HclError.Parse(_) => false,
+    }
+    assert chained_err
+
+    // Division by zero fails cleanly instead of trapping
+    let div_zero: bool = try {
+        let _ = eval_e("10 / 0", ctx)?
+        false
+    } catch {
+        HclError.Eval(e) => e.kind is .DivisionByZero,
+        HclError.Parse(_) => false,
+    }
+    assert div_zero
+
+    // Logical ops and conditional short-circuiting
+    assert eval_e("true && !false", ctx)? == Value.Bool(true)
+    assert eval_e("false || true", ctx)? == Value.Bool(true)
+    assert eval_e("true ? \"yes\" : undefined_var", ctx)? == Value.Str("yes")
+    assert eval_e("false ? undefined_var : \"no\"", ctx)? == Value.Str("no")
+    assert eval_e("[\n  true\n  ? \"a\"\n  : \"b\"\n][0]", ctx)? == Value.Str("a")
+}
+
+test "eval traversals attr splat and full splat" {
+    let ctx: Context = Context.new()
+
+    // Legacy index, bracket index, get-attr, and chained access
+    assert eval_e("[1, 2, 3].1", ctx)? == Value.Int(2)
+    assert eval_e("[1, 2, 3][2]", ctx)? == Value.Int(3)
+    assert eval_e("{ foo = [1, 2, 3], bar = [] }.foo[2]", ctx)? == Value.Int(3)
+    assert eval_e("{ \"a-b\" = 99 }[\"a-b\"]", ctx)? == Value.Int(99)
+
+    // Full splat and attr splat on arrays, non-arrays, and null
+    assert eval_e("[{ foo = 2 }, { foo = 1, bar = 2 }][*].foo", ctx)? == eval_e("[2, 1]", ctx)?
+    assert eval_e("[{ foo = 2 }, { foo = 1, bar = 2 }].*.foo", ctx)? == eval_e("[2, 1]", ctx)?
+    assert eval_e("{ foo = [1, 2, 3] }[*].foo", ctx)? == eval_e("[[1, 2, 3]]", ctx)?
+    assert eval_e("{ foo = [1, 2, 3] }.*.foo", ctx)? == eval_e("[[1, 2, 3]]", ctx)?
+    assert eval_e("null[*].foo", ctx)? == eval_e("[]", ctx)?
+    assert eval_e("null.*.foo", ctx)? == eval_e("[]", ctx)?
+
+    // Crucial HCL2 difference: AttrSplat stops before `[1]`, FullSplat applies `[1]` to each element!
+    let nested: str = "[{ foo = { bar = [1, 2, 3] } }, { foo = { bar = [10, 20, 30] } }]"
+    assert eval_e("$nested.*.foo.bar[1]", ctx)? == eval_e("[10, 20, 30]", ctx)?
+    assert eval_e("$nested[*].foo.bar[1]", ctx)? == eval_e("[2, 20]", ctx)?
+
+    // Out-of-bounds index error
+    let oob: bool = try {
+        let _ = eval_e("[1, 2, 3].5", ctx)?
+        false
+    } catch {
+        HclError.Eval(e) => e.kind is .IndexOutOfBounds,
+        HclError.Parse(_) => false,
+    }
+    assert oob
+}
+
+test "eval for expressions filter lexicographic order and grouping" {
+    let ctx: Context = Context.new()
+
+    assert eval_e("[for item in [1, 2, 3, 4, 5, 6, 7] : item * 2 if item < 5]", ctx)? == eval_e("[2, 4, 6, 8]", ctx)?
+    assert eval_e("{for k, v in {a = \"1\", b = \"2\", c = \"3\", d = \"4\"} : v => k if k != \"d\"}", ctx)?
+        == eval_e("{\"1\" = \"a\", \"2\" = \"b\", \"3\" = \"c\"}", ctx)?
+
+    // HCL2 spec: iterating an object visits keys in lexicographic order regardless of source order
+    assert eval_e("[for k, v in {b = 1, c = 3, a = 2} : k]", ctx)? == eval_e("[\"a\", \"b\", \"c\"]", ctx)?
+    assert eval_e("[for v in {b = 1, c = 3, a = 2} : v]", ctx)? == eval_e("[2, 1, 3]", ctx)?
+    assert eval_e("{for k, v in {b = 1, c = 3, a = 2} : \"x\" => v...}", ctx)? == eval_e("{x = [2, 1, 3]}", ctx)?
+
+    // Grouping multiple keys
+    let grp: Value = eval_e("{for x in [{g = \"a\", v = 1}, {g = \"b\", v = 2}, {g = \"a\", v = 3}] : x.g => x.v...}", ctx)?
+    assert grp == eval_e("{ a = [1, 3], b = [2] }", ctx)?
+
+    // Duplicate key without `...` fails DuplicateKey
+    let dup_err: bool = try {
+        let _ = eval_e("{for v in [1, 2] : \"same\" => v}", ctx)?
+        false
+    } catch {
+        HclError.Eval(e) => e.kind is .DuplicateKey,
+        HclError.Parse(_) => false,
+    }
+    assert dup_err
+
+    // Non-string/bool/number key fails TypeMismatch
+    let key_err: bool = try {
+        let _ = eval_e("{for v in [1] : null => v}", ctx)?
+        false
+    } catch {
+        HclError.Eval(e) => e.kind is .TypeMismatch,
+        HclError.Parse(_) => false,
+    }
+    assert key_err
+}
+
+test "eval interpolation unwrapping and string directive escapes" {
+    let ctx: Context = Context.new()
+
+    // Single-interpolation unwrapping returns typed Values
+    assert eval_e(r#""${null}""#, ctx)? == Value.Null
+    assert eval_e(r#""${true}""#, ctx)? == Value.Bool(true)
+    assert eval_e(r#""${42}""#, ctx)? == Value.Int(42)
+    assert eval_e(r#""${1 + 1 == 2}""#, ctx)? == Value.Bool(true)
+    assert eval_e(r#""${"foo"}""#, ctx)? == Value.Str("foo")
+    assert eval_e(r#""${"${true}"}""#, ctx)? == Value.Bool(true)
+
+    // Directive escapes inside quoted strings (upstream eval.rs)
+    assert eval_e(r#""a\n%{if true}b\n%{endif}""#, ctx)? == Value.Str("a\nb\n")
+    assert eval_e(r#""%{if true}a\"b%{endif}""#, ctx)? == Value.Str("a\"b")
+    assert eval_e(r#""%{if true}a\\b%{endif}""#, ctx)? == Value.Str("a\\b")
+    assert eval_e(r#""%{if false}a%{else}\t%{endif}""#, ctx)? == Value.Str("\t")
+    assert eval_e(r#""%{for v in [1, 2]}\"${v}\"%{endfor}""#, ctx)? == Value.Str("\"1\"\"2\"")
+}
+
+test "eval standalone templates and quoted strip markers" {
+    let ctx: Context = Context.new()
+    ctx.declare_var("name", Value.Str("World"))
+    ctx.declare_var("what", Value.Str(" render a list"))
+    ctx.declare_var("items", eval_e("[\"foo\", \"bar\", \"baz\"]", ctx)?)
+
+    assert eval_template_str(r#"Hello, ${name ~} !"#, ctx)? == "Hello, World!"
+    assert eval_template_str(r#"Value: ${name}, escaped: $${name}"#, ctx)? == r#"Value: World, escaped: ${name}"#
+
+    let bill: str = "Bill of materials:\n%{ for item in items ~}\n- $${item}\n%{ endfor ~}\n"
+    assert eval_template_str(bill, ctx)? == "Bill of materials:\n- foo\n- bar\n- baz\n"
+
+    // Quoted string template strip markers strip ALL adjacent whitespace including newlines
+    assert eval_e(r#""items:\n  %{~ for v in ["a", "b"] ~}\n    - ${v}\n  %{~ endfor ~}\n""#, ctx)? == Value.Str("items:- a- b")
+    assert eval_e(r#""a  \n\n  ${~ 1 ~}  \n\n b""#, ctx)? == Value.Str("a1b")
+    assert eval_e(r#""a \r\n ${~ 1 ~} \r\n b""#, ctx)? == Value.Str("a1b")
+    assert eval_e(r#""%{if true}a\n  %{~ if true ~}\n  b%{endif}%{endif}""#, ctx)? == Value.Str("ab")
+    assert eval_e(r#""%{if false}x%{else ~}  \n\n y \n %{~ endif}""#, ctx)? == Value.Str("y")
+}
+
+test "eval heredoc and indented heredoc upstream terraform matrix" {
+    let ctx: Context = Context.new()
+    ctx.declare_var("bar", Value.Str("Bar"))
+    ctx.declare_var("space_bar", Value.Str("  Bar"))
+
+    // Specsuite heredoc-indent.hcl & heredoc-noescape.hcl & heredoc.hcl
+    assert eval_e("<<-EOF\n  Indent was stripped.\n    And it was the correct amount.\n  EOF", ctx)?
+        == Value.Str("Indent was stripped.\n  And it was the correct amount.\n")
+    assert eval_e("<<-EOT\n        www\\\\.example\\\\.com\n    EOT", ctx)?
+        == Value.Str("www\\\\.example\\\\.com\n")
+    assert eval_e("<<-EOT\n\tFoo\n  Bar\n  Baz\n  EOT", ctx)?
+        == Value.Str("Foo\n Bar\n Baz\n")
+    assert eval_e("<<-EOT\n   \u{2003}\u{2003}Foo\n    Bar\n    Baz\n  EOT", ctx)?
+        == Value.Str("\u{2003}Foo\nBar\nBaz\n")
+    assert eval_e("<<-EOF\n  make TARGET=$$$${GIT_BRANCH}\n  EOF", ctx)?
+        == Value.Str("make TARGET=$${GIT_BRANCH}\n")
+
+    // Upstream eval_indented_heredoc matrix
+    assert eval_e("<<-EOT\n  $${true ?\n  1 : 2}\n  EOT", ctx)? == Value.Str("1\n")
+    assert eval_e("<<-EOT\n  $${<<EOT\nfoo\nEOT\n}\n  EOT", ctx)? == Value.Str("foo\n\n")
+    assert eval_e("<<-EOT\n  a\n    $${<<-EOT\n    foo\n    EOT\n}\n  EOT", ctx)? == Value.Str("a\n  foo\n\n")
+    assert eval_e("<<-EOT\n  a %{if true ==\n  true}yes%{endif}\n  b\n  EOT", ctx)? == Value.Str("a yes\nb\n")
+    assert eval_e("<<-EOT\n  %{if !\ntrue}no%{else}\n  yes\n  %{endif}\n  EOT", ctx)? == Value.Str("\nyes\n\n")
+    assert eval_e("<<-EOT\n  %{for v in [1]}\n  $${v}\n  %{endfor}\n  EOT", ctx)? == Value.Str("\n1\n\n")
+    assert eval_e("<<-EOT\n    %{if true}\n  yes\n  %{endif}\n  EOT", ctx)? == Value.Str("  \nyes\n\n")
+    assert eval_e("<<-EOT\n  %{if true}\n$${1}\n  %{endif}\n  EOT", ctx)? == Value.Str("  \n1\n  \n")
+    assert eval_e("<<-EOT\n  foo\n\n  bar\n  EOT", ctx)? == Value.Str("foo\n\nbar\n")
+    assert eval_e("<<-EOT\n    foo\n  \n    bar\n  EOT", ctx)? == Value.Str("foo\n  \nbar\n")
+}
+
+test "eval heredoc strip markers and indented heredoc strip markers" {
+    let ctx: Context = Context.new()
+
+    // Flush heredoc strip markers (upstream eval_heredoc_strip_markers)
+    assert eval_e("<<EOT\nitems:\n  %{~ for v in [\"a\", \"b\"] ~}\n    - $${v}\n  %{~ endfor ~}\nEOT", ctx)?
+        == Value.Str("items:\n    - a\n    - b\n")
+    assert eval_e("<<EOT\nfoo  \n%{~ if true}bar%{endif}\nEOT", ctx)?
+        == Value.Str("foobar\n")
+    assert eval_e("<<EOT\nfoo\n\n  %{~ if true ~}\n\n  bar\n%{endif}\nEOT", ctx)?
+        == Value.Str("foo\n\n\n  bar\n\n")
+    assert eval_e("<<EOT\na  $${~ \"b\" ~}  \n  c\nEOT", ctx)?
+        == Value.Str("ab  c\n")
+    assert eval_e("<<EOT\n%{if false}x%{else ~}  \n  y  \n  %{~ endif}\nEOT", ctx)?
+        == Value.Str("  y  \n\n")
+
+    // Indented heredoc strip markers (upstream eval_indented_heredoc_strip_markers)
+    assert eval_e("<<-EOT\n %{for v in [1]~}\n $${v}\n %{endfor}\n EOT", ctx)?
+        == Value.Str(" 1\n\n")
+    assert eval_e("<<-EOT\n %{if true~}\n yes\n %{~endif}\n EOT", ctx)?
+        == Value.Str("  yes\n\n")
+    assert eval_e("<<-EOT\n items:\n %{~ for v in [\"a\", \"b\"] ~}\n - $${v}\n %{~ endfor ~}\n EOT", ctx)?
+        == Value.Str(" items:\n - a\n - b\n")
+    assert eval_e("<<-EOT\n    a\n  %{~ if true ~}\n    b\n  %{~ endif ~}\n    c\n  EOT", ctx)?
+        == Value.Str("    a\n    b\n    c\n")
+    assert eval_e("<<-EOT\n  a $${~ \"b\" ~}\n  c\n  EOT", ctx)?
+        == Value.Str("ab  c\n")
+    assert eval_e("<<-EOT\n  a\n  b\n$${~ \"c\"}\n  EOT", ctx)?
+        == Value.Str("a\nbc\n")
+    assert eval_e("<<-EOT\n    a\n      $${~ \"b\" ~}\n    c\n  EOT", ctx)?
+        == Value.Str("    a\nb    c\n")
+}
+
+test "eval all 25+ built-in functions" {
+    let ctx: Context = Context.new()
+
+    // String built-ins
+    assert eval_e("lower(\"HeLLo\")", ctx)? == Value.Str("hello")
+    assert eval_e("upper(\"HeLLo\")", ctx)? == Value.Str("HELLO")
+    assert eval_e("trimspace(\"  \\t hello \\n \")", ctx)? == Value.Str("hello")
+    assert eval_e("trim(\"?!hello!?\", \"?!\")", ctx)? == Value.Str("hello")
+    assert eval_e("trimprefix(\"aws_s3\", \"aws_\")", ctx)? == Value.Str("s3")
+    assert eval_e("trimsuffix(\"main.tf\", \".tf\")", ctx)? == Value.Str("main")
+    assert eval_e("replace(\"a-b-c\", \"-\", \"_\")", ctx)? == Value.Str("a_b_c")
+    assert eval_e("split(\",\", \"a,b,c\")", ctx)? == eval_e("[\"a\", \"b\", \"c\"]", ctx)?
+    assert eval_e("join(\"-\", [\"a\", \"b\"], [\"c\"])", ctx)? == Value.Str("a-b-c")
+    assert eval_e("startswith(\"terraform\", \"terra\")", ctx)? == Value.Bool(true)
+    assert eval_e("endswith(\"main.tf\", \".tf\")", ctx)? == Value.Bool(true)
+    assert eval_e("substr(\"hello world\", 1, 4)", ctx)? == Value.Str("ello")
+    assert eval_e("substr(\"hello\", -2, 2)", ctx)? == Value.Str("lo")
+
+    // Printf `format`
+    assert eval_e("format(\"Hello, %s! count=%04d pi=%.2f hex=%X bool=%t 100%%\", \"TF\", 7, 3.14159, 255, true)", ctx)?
+        == Value.Str("Hello, TF! count=0007 pi=3.14 hex=FF bool=true 100%")
+    assert eval_e("format(\"%-5s|\", \"hi\")", ctx)? == Value.Str("hi   |")
+
+    // Collection built-ins
+    assert eval_e("length(\"hello\")", ctx)? == Value.Int(5)
+    assert eval_e("length([1, 2, 3])", ctx)? == Value.Int(3)
+    assert eval_e("length({a = 1, b = 2})", ctx)? == Value.Int(2)
+    assert eval_e("concat([1, 2], [3], [4, 5])", ctx)? == eval_e("[1, 2, 3, 4, 5]", ctx)?
+    assert eval_e("compact([\"a\", \"\", null, \"b\"])", ctx)? == eval_e("[\"a\", \"b\"]", ctx)?
+    assert eval_e("coalesce(null, \"\", \"first\", \"second\")", ctx)? == Value.Str("first")
+    assert eval_e("coalescelist([], [1, 2], [3])", ctx)? == eval_e("[1, 2]", ctx)?
+    assert eval_e("merge({a = 1, b = 2}, {b = 20, c = 3})", ctx)? == eval_e("{a = 1, b = 20, c = 3}", ctx)?
+    assert eval_e("keys({c = 3, a = 1, b = 2})", ctx)? == eval_e("[\"a\", \"b\", \"c\"]", ctx)?
+    assert eval_e("values({c = 3, a = 1, b = 2})", ctx)? == eval_e("[1, 2, 3]", ctx)?
+    assert eval_e("lookup({a = 10}, \"a\", 0)", ctx)? == Value.Int(10)
+    assert eval_e("lookup({a = 10}, \"missing\", 42)", ctx)? == Value.Int(42)
+    assert eval_e("contains([\"a\", \"b\", \"c\"], \"b\")", ctx)? == Value.Bool(true)
+    assert eval_e("contains([1, 2, 3], 4)", ctx)? == Value.Bool(false)
+    assert eval_e("flatten([[1, [2, 3]], [], [4]])", ctx)? == eval_e("[1, 2, 3, 4]", ctx)?
+    assert eval_e("distinct([\"a\", \"b\", \"a\", \"c\", \"b\"])", ctx)? == eval_e("[\"a\", \"b\", \"c\"]", ctx)?
+    assert eval_e("reverse([1, 2, 3])", ctx)? == eval_e("[3, 2, 1]", ctx)?
+    assert eval_e("sort([\"e\", \"d\", \"a\", \"x\"])", ctx)? == eval_e("[\"a\", \"d\", \"e\", \"x\"]", ctx)?
+    assert eval_e("element([\"a\", \"b\", \"c\"], 4)", ctx)? == Value.Str("b")
+    assert eval_e("zipmap([\"a\", \"b\"], [1, 2])", ctx)? == eval_e("{a = 1, b = 2}", ctx)?
+    assert eval_e("range(1, 7, 2)", ctx)? == eval_e("[1, 3, 5]", ctx)?
+
+    // Numeric & conversion built-ins
+    assert eval_e("min(12, 54, 3, -4)", ctx)? == Value.Int(-4)
+    assert eval_e("max(12, 54, 3, 54.5)", ctx)? == Value.Float(54.5)
+    assert eval_e("abs(-42)", ctx)? == Value.Int(42)
+    assert eval_e("abs(-3.5)", ctx)? == Value.Float(3.5)
+    assert eval_e("ceil(2.1)", ctx)? == Value.Int(3)
+    assert eval_e("floor(2.9)", ctx)? == Value.Int(2)
+    assert eval_e("toset([\"b\", \"a\", \"b\", \"c\"])", ctx)? == eval_e("[\"a\", \"b\", \"c\"]", ctx)?
+    assert eval_e("tostring(42)", ctx)? == Value.Str("42")
+    assert eval_e("tonumber(\"3.5\")", ctx)? == Value.Float(3.5)
+    assert eval_e("tobool(\"true\")", ctx)? == Value.Bool(true)
+
+    // Function argument expansion `...`
+    assert eval_e("min([55, 2453, 2]...)", ctx)? == Value.Int(2)
+    assert eval_e("merge([{a = 1}, {b = 2}]...)", ctx)? == eval_e("{a = 1, b = 2}", ctx)?
+
+    // Lazy `try` and `can`
+    assert eval_e("try(undefined_var.foo, 10 / 0, \"fallback\")", ctx)? == Value.Str("fallback")
+    assert eval_e("can(undefined_var.foo)", ctx)? == Value.Bool(false)
+    assert eval_e("can(1 + 2)", ctx)? == Value.Bool(true)
+
+    // JSON encode/decode built-ins
+    let encoded: Value = eval_e("jsonencode({ name = \"web\", ports = [80, 443], tls = true })", ctx)?
+    assert encoded is .Str(_)
+    let decoded: Value = eval_e("jsondecode(jsonencode({ name = \"web\", ports = [80, 443], tls = true }))", ctx)?
+    assert decoded == eval_e("{ name = \"web\", ports = [80, 443], tls = true }", ctx)?
+}
+
+priv fn custom_double(args: Vec<Value>, span: Span) -> Result<Value, EvalError> {
+    if args.len() != 1u64 {
+        return .Err(EvalError.new(.FuncError, span, "expected 1 arg"))
+    }
+    match args[0u64] {
+        .Int(i) => .Ok(Value.Int(i * 2)),
+        _ => .Err(EvalError.new(.TypeMismatch, span, "expected int")),
+    }
+}
+
+test "eval custom function and disabled builtins" {
+    let ctx: Context = Context.without_builtins()
+    ctx.declare_func("double", custom_double)
+    assert eval_e("double(21)", ctx)? == Value.Int(42)
+
+    let missing: bool = try {
+        let _ = eval_e("lower(\"HI\")", ctx)?
+        false
+    } catch {
+        HclError.Eval(e) => e.kind is .UndefinedFunc,
+        HclError.Parse(_) => false,
+    }
+    assert missing
+}
+
+test "eval body and JSON interop" {
+    let ctx: Context = Context.new()
+    ctx.declare_var("env", Value.Str("prod"))
+    ctx.declare_var("ports", eval_e("[80, 443]", ctx)?)
+
+    let src: str = "service = \"api-\" != \"\" ? upper(env) : \"none\"\ncount   = length(ports)\n\nresource \"aws_lb\" \"main\" {\n  name  = \"lb-$${env}\"\n  ports = [for p in ports : p if p > 0]\n}\n"
+    let body: Body = parse_body(src)?
+    let evaled_body: Body = eval_body(body, ctx)?
+    assert evaled_body.items.len() == 3u64
+
+    let val: Value = eval_body_to_value(body, ctx)?
+    let json_s: str = val.to_json_str()
+    let roundtrip: Value = Value.from_json_str(json_s)?
+    assert roundtrip == val
+
+    let jv: std.json.Value = val.to_json_value()
+    let from_jv: Value = Value.from_json_value(jv)?
+    assert from_jv == val
+
+    // Direct hcl_to_json_str convenience helper
+    let direct_json: str = hcl_to_json_str(src, ctx)?
+    assert direct_json == json_s
+}
+
+test "eval specsuite operators.hcl and heredoc.hcl full bodies" {
+    let ctx: Context = Context.new()
+    ctx.declare_var("bar", Value.Str("Bar"))
+    ctx.declare_var("space_bar", Value.Str("  Bar"))
+
+    let ops_src: str = "equality \"==\" {\n  exactly = \"a\" == \"a\"\n  not     = \"a\" == \"b\"\n  num_mis = \"1\" == 1\n}\ninequality \"<=\" {\n  lt = 1 <= 2\n  gt = 2 <= 1\n  eq = 1 <= 1\n}\narithmetic {\n  add      = 2 + 3.5\n  sub      = 3.5 - 2\n  sub_neg  = 2 - 3.5\n  mul      = 2 * 4.5\n  div      = 1 / 10\n  mod      = 11 % 5\n  mod_frac = 11 % 5.1\n}\nlogical_unary \"!\" {\n  t = !true\n  f = !false\n}\n"
+    let ops_val: Value = eval_str(ops_src, ctx)?
+    let .Some(root_obj) = ops_val.as_object_view() else { assert false; return () }
+    let .Some(arith_v) = root_obj.get_view("arithmetic") else { assert false; return () }
+    let .Some(arith_obj) = arith_v.as_object_view() else { assert false; return () }
+    assert arith_obj.get_cloned("add") == .Some(Value.Float(5.5))
+    assert arith_obj.get_cloned("mul") == .Some(Value.Int(9))
+    assert arith_obj.get_cloned("div") == .Some(Value.Float(0.1))
+    assert arith_obj.get_cloned("mod") == .Some(Value.Int(1))
+
+    // Specsuite heredoc.hcl normal vs indent blocks
+    let h_src: str = "normal {\n  indented = <<EOT\n    Foo\n    Bar\n    Baz\n  EOT\n  marker_at_suffix = <<EOT\n    NOT EOT\n  EOT\n}\nindent {\n  indented = <<-EOT\n    Foo\n    Bar\n    Baz\n  EOT\n  indented_less = <<-EOT\n    Foo\n  Bar\n    Baz\n  EOT\n  interp_indented_less = <<-EOT\n    Foo\n  $${space_bar}\n    Baz\n  EOT\n}\n"
+    let h_val: Value = eval_str(h_src, ctx)?
+    let .Some(h_root) = h_val.as_object_view() else { assert false; return () }
+    let .Some(norm_v) = h_root.get_view("normal") else { assert false; return () }
+    let .Some(norm_o) = norm_v.as_object_view() else { assert false; return () }
+    assert norm_o.get_cloned("indented") == .Some(Value.Str("    Foo\n    Bar\n    Baz\n"))
+    assert norm_o.get_cloned("marker_at_suffix") == .Some(Value.Str("    NOT EOT\n"))
+
+    let .Some(ind_v) = h_root.get_view("indent") else { assert false; return () }
+    let .Some(ind_o) = ind_v.as_object_view() else { assert false; return () }
+    assert ind_o.get_cloned("indented") == .Some(Value.Str("Foo\nBar\nBaz\n"))
+    assert ind_o.get_cloned("indented_less") == .Some(Value.Str("  Foo\nBar\n  Baz\n"))
+    assert ind_o.get_cloned("interp_indented_less") == .Some(Value.Str("  Foo\n  Bar\n  Baz\n"))
+
+    // Error diagnostic formatting sanity
+    let pe: ParseError = ParseError.new(.UnexpectedToken, Span.new(0u64, 1u64, 2u64, 5u64), "bad token")
+    assert pe.format() == "HCL parse error at 2:5: bad token"
+    let ee: EvalError = EvalError.new(.UndefinedVar, Span.new(0u64, 3u64, 1u64, 4u64), "undefined variable `x`")
+    assert ee.format() == "HCL eval error at 1:4: undefined variable `x`"
+}

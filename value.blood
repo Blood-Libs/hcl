@@ -1,0 +1,556 @@
+/// HCL2 runtime `Value` model, HashDoS-safe `HclObject` (`std.SecureMap`),
+/// HCL2 numeric arithmetic & equality semantics, and `std.json.Value` conversion.
+namespace hcl
+
+/// HashDoS-resistant HCL2 object backed by `std.SecureMap<str, Value>`.
+pub struct HclObject {
+    priv entries: std.SecureMap<str, Value>,
+}
+
+/// Construct an empty `HclObject` with the deterministic pure SipHash key.
+pub fn HclObject.new() -> HclObject {
+    HclObject { entries: std.SecureMap.with_key<str, Value>(hcl_sip_key()) }
+}
+
+/// Construct an empty `HclObject` with pre-allocated capacity.
+pub fn HclObject.with_capacity(cap: u64) -> HclObject {
+    HclObject { entries: std.SecureMap.with_key_and_capacity<str, Value>(hcl_sip_key(), cap) }
+}
+
+/// Construct an empty `HclObject` with a caller-supplied SipHash key.
+pub fn HclObject.with_key(key: std.crypto.SipKey) -> HclObject {
+    HclObject { entries: std.SecureMap.with_key<str, Value>(key) }
+}
+
+pub fn HclObject.len(o: HclObject) -> u64 {
+    o.entries.len()
+}
+
+pub fn HclObject.is_empty(o: HclObject) -> bool {
+    o.entries.is_empty()
+}
+
+pub fn HclObject.insert(mut o: HclObject, key: str, move val: Value) {
+    o.entries.insert(key.clone(), move val)
+}
+
+pub fn HclObject.contains(o: HclObject, key: str) -> bool {
+    o.entries.contains_str(key)
+}
+
+pub fn HclObject.get_view(o: HclObject, key: str) -> Option<view Value> {
+    o.entries.get_view_str(key)
+}
+
+pub fn HclObject.get_cloned(o: HclObject, key: str) -> Option<Value> {
+    o.entries.get_cloned_str(key)
+}
+
+pub fn HclObject.keys_view(o: HclObject) -> [str] {
+    o.entries.keys_view()
+}
+
+pub fn HclObject.values_view(o: HclObject) -> [Value] {
+    o.entries.values_view()
+}
+
+/// Return a freshly sorted list of keys in lexicographic order (per HCL2 spec).
+pub fn HclObject.sorted_keys(o: HclObject) -> Vec<str> {
+    let ks: [str] = o.entries.keys_view()
+    let out: Vec<str> = Vec.with_capacity(ks.len)
+    for i in 0u64..ks.len {
+        out.push(ks[i].clone())
+    }
+    out.sort_by { (a: str, b: str) -> Ordering => std.text.cmp(a, b) }
+    move out
+}
+
+/// Append `val` into an `Array` stored at `key`, creating a new array if absent.
+/// Used by object `for` expressions with grouping (`...`).
+pub fn HclObject.push_grouped(mut o: HclObject, key: str, move val: Value) {
+    if o.entries.index_of_str_opt(key) is .Some(idx) {
+        let existing: Value = o.entries.values_view()[idx].clone()
+        match existing {
+            .Array(xs) => {
+                xs.push(move val)
+                o.entries.insert(key.clone(), Value.Array(move xs))
+            },
+            _ => {
+                let arr: Vec<Value> = Vec.with_capacity(1u64)
+                arr.push(move val)
+                o.entries.insert(key.clone(), Value.Array(move arr))
+            },
+        }
+    } else {
+        let arr: Vec<Value> = Vec.with_capacity(1u64)
+        arr.push(move val)
+        o.entries.insert(key.clone(), Value.Array(move arr))
+    }
+}
+
+/// Dynamic HCL2 runtime value.
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Array(Vec<Value>),
+    Object(HclObject),
+}
+
+// --- Convenience constructors ---
+
+pub fn Value.null() -> Value { Value.Null }
+pub fn Value.bool(b: bool) -> Value { Value.Bool(b) }
+pub fn Value.int(i: i64) -> Value { Value.Int(i) }
+pub fn Value.float(f: f64) -> Value { Value.Float(f) }
+pub fn Value.str(s: str) -> Value { Value.Str(s.clone()) }
+pub fn Value.array(move xs: Vec<Value>) -> Value { Value.Array(move xs) }
+pub fn Value.object(move o: HclObject) -> Value { Value.Object(move o) }
+
+/// Human-readable HCL2 runtime type name.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "bool",
+        .Int(_) | .Float(_) => "number",
+        .Str(_) => "string",
+        .Array(_) => "tuple",
+        .Object(_) => "object",
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        .Float(f) => float_to_exact_i64(f),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    match v {
+        .Str(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_array_view(v: Value) -> Option<[Value]> {
+    match v {
+        .Array(xs) => .Some(xs.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_object_view(v: Value) -> Option<view HclObject> {
+    match v {
+        .Object(o) => .Some(o),
+        _ => .None,
+    }
+}
+
+// --- IEEE 754 & HCL2 Numeric Helpers ---
+
+priv const HCL_TWO_POW_63: f64 = 9223372036854775808.0
+priv const HCL_NEG_TWO_POW_63: f64 = -9223372036854775808.0
+
+@inline
+pub fn f64_is_finite(x: f64) -> bool {
+    let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
+    mag < std.f64.INF
+}
+
+@inline
+pub fn f64_is_nan(x: f64) -> bool {
+    let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
+    mag > std.f64.INF
+}
+
+/// Convert `f` to `i64` iff it is an exact integer in `[-2^63, 2^63)`.
+pub fn float_to_exact_i64(f: f64) -> Option<i64> {
+    if !f64_is_finite(f) {
+        return .None
+    }
+    if f >= HCL_NEG_TWO_POW_63 && f < HCL_TWO_POW_63 {
+        let i: i64 = f.to_i64()
+        if i.to_f64() == f {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Construct a normalized HCL2 numeric `Value` from a finite `f64`
+/// (exact integral values within `i64` range normalize to `Value.Int`, matching `hcl-rs`).
+pub fn value_from_f64(f: f64, span: Span) -> Value fails { EvalError } {
+    if !f64_is_finite(f) {
+        fail EvalError.new(.Overflow, span, "numeric result is not finite")
+    }
+    if float_to_exact_i64(f) is .Some(i) {
+        Value.Int(i)
+    } else {
+        Value.Float(f)
+    }
+}
+
+/// Format an `f64` cleanly in shortest decimal notation (suppressing `-0` to `0`).
+pub fn format_f64_hcl(f: f64) -> str {
+    let norm: f64 = if f == 0.0 { 0.0 } else { f }
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, norm)
+    move out
+}
+
+/// Truncate `f` toward zero (pure IEEE 754 without requiring C `libm`).
+pub fn f64_trunc(x: f64) -> f64 {
+    if !f64_is_finite(x) || x == 0.0 {
+        return x
+    }
+    let abs_x: f64 = x.abs()
+    if abs_x >= 4503599627370496.0 {
+        // |x| >= 2^52: already an exact integer in IEEE 754 f64.
+        return x
+    }
+    let i: i64 = x.to_i64()
+    i.to_f64()
+}
+
+/// Floor of `f` toward negative infinity.
+pub fn f64_floor(x: f64) -> f64 {
+    let t: f64 = f64_trunc(x)
+    if x < t { t - 1.0 } else { t }
+}
+
+/// Ceiling of `f` toward positive infinity.
+pub fn f64_ceil(x: f64) -> f64 {
+    let t: f64 = f64_trunc(x)
+    if x > t { t + 1.0 } else { t }
+}
+
+/// Floating-point remainder `a % b` matching Rust / IEEE fmod (`a - trunc(a / b) * b`).
+pub fn f64_rem(a: f64, b: f64) -> f64 {
+    let q: f64 = f64_trunc(a / b)
+    a - q * b
+}
+
+// --- HCL2 Value Equality & Ordering ---
+
+/// HCL2 semantic equality (`==`): integers and floats compare by mathematical value
+/// (`1 == 1.0`, `0 == -0.0`), arrays elementwise, objects by key/value set.
+pub fn values_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => !f64_is_nan(x) && !f64_is_nan(y) && x == y,
+        (.Int(x), .Float(y)) => !f64_is_nan(y) && x.to_f64() == y,
+        (.Float(x), .Int(y)) => !f64_is_nan(x) && x == y.to_f64(),
+        (.Str(x), .Str(y)) => x == y,
+        (.Array(xs), .Array(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0u64..xs.len() {
+                if !values_equal(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Object(xo), .Object(yo)) => {
+            if xo.len() != yo.len() {
+                return false
+            }
+            let ks: [str] = xo.keys_view()
+            let vs: [Value] = xo.values_view()
+            for i in 0u64..ks.len {
+                let .Some(yv) = yo.get_view(ks[i]) else {
+                    return false
+                }
+                if !values_equal(vs[i], yv) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Compare two numeric HCL2 values, failing `InvalidBinaryOp` if either is not a number.
+pub fn compare_numbers(a: Value, b: Value, span: Span) -> Ordering fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => std.Ord.cmp(x, y),
+        (.Float(x), .Float(y)) => {
+            if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+        },
+        (.Int(x), .Float(y)) => {
+            let xf: f64 = x.to_f64()
+            if xf < y { Ordering.Less } else if xf > y { Ordering.Greater } else { Ordering.Equal }
+        },
+        (.Float(x), .Int(y)) => {
+            let yf: f64 = y.to_f64()
+            if x < yf { Ordering.Less } else if x > yf { Ordering.Greater } else { Ordering.Equal }
+        },
+        _ => fail EvalError.new(
+            .InvalidBinaryOp,
+            span,
+            "numeric comparison requires numbers, got `${a.type_name()}` and `${b.type_name()}`",
+        ),
+    }
+}
+
+/// Convert a `Value` to its string form for template interpolation (`${...}`).
+pub fn Value.to_template_str(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "$i",
+        .Float(f) => format_f64_hcl(f),
+        .Str(s) => s.clone(),
+        .Array(_) | .Object(_) => v.to_json_str(),
+    }
+}
+
+/// Convert an evaluated `Value` into a literal AST `Expr`.
+pub fn Value.to_expr(v: Value) -> Expr {
+    let sp: Span = Span.zero()
+    match v {
+        .Null => Expr.Null { span: sp },
+        .Bool(b) => Expr.Bool { value: b, span: sp },
+        .Int(i) => Expr.Int { value: i, span: sp },
+        .Float(f) => Expr.Float { value: f, span: sp },
+        .Str(s) => Expr.Str { value: s.clone(), span: sp },
+        .Array(xs) => {
+            let items: Vec<Expr> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                items.push(xs[i].to_expr())
+            }
+            Expr.Tuple { items: move items, span: sp }
+        },
+        .Object(o) => {
+            let ks: [str] = o.keys_view()
+            let vs: [Value] = o.values_view()
+            let entries: Vec<ObjectEntry> = Vec.with_capacity(ks.len)
+            for i in 0u64..ks.len {
+                let key_str: view str = ks[i]
+                let key: ObjectKey = if is_valid_object_key(key_str) {
+                    ObjectKey.Ident(key_str.to_owned())
+                } else {
+                    ObjectKey.Expr(Box.new(Expr.Str { value: key_str.to_owned(), span: sp }))
+                }
+                entries.push(ObjectEntry {
+                    key: move key,
+                    value: vs[i].to_expr(),
+                    colon: false,
+                    span: sp,
+                })
+            }
+            Expr.Object { entries: move entries, span: sp }
+        },
+    }
+}
+
+// --- `Eq` and `Show` for `HclObject` and `Value` ---
+
+impl Eq for HclObject {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.entries.len() != b.entries.len() {
+            return false
+        }
+        let ks: [str] = a.entries.keys_view()
+        let vs: [Value] = a.entries.values_view()
+        for i in 0u64..ks.len {
+            let .Some(bv) = b.entries.get_view_str(ks[i]) else {
+                return false
+            }
+            if vs[i] != bv {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        values_equal(a, b)
+    }
+}
+
+impl std.Show for HclObject {
+    fn show(o: Self, mut s: str) {
+        s.push("{")
+        let ks: [str] = o.entries.keys_view()
+        let vs: [Value] = o.entries.values_view()
+        for i in 0u64..ks.len {
+            if i > 0u64 {
+                s.push(", ")
+            }
+            s.push("\"")
+            s.push(ks[i])
+            s.push("\": ")
+            std.Show.show(vs[i], mut s)
+        }
+        s.push("}")
+    }
+}
+
+impl std.Show for Value {
+    fn show(v: Self, mut s: str) {
+        match v {
+            .Null => s.push("null"),
+            .Bool(b) => s.push(if b { "true" } else { "false" }),
+            .Int(i) => std.text.push_i64(mut s, i),
+            .Float(f) => s.push(format_f64_hcl(f)),
+            .Str(t) => {
+                s.push("\"")
+                s.push(t)
+                s.push("\"")
+            },
+            .Array(xs) => {
+                s.push("[")
+                for i in 0u64..xs.len() {
+                    if i > 0u64 {
+                        s.push(", ")
+                    }
+                    std.Show.show(xs[i], mut s)
+                }
+                s.push("]")
+            },
+            .Object(o) => std.Show.show(o, mut s),
+        }
+    }
+}
+
+// --- `std.json.Value` Interoperability ---
+
+/// Convert an HCL2 `Value` into a `std.json.Value`.
+pub fn Value.to_json_value(v: Value) -> std.json.Value {
+    match v {
+        .Null => std.json.Value.Null,
+        .Bool(b) => std.json.Value.Bool { value: b },
+        .Int(i) => std.json.Value.Number { value: std.json.Number { text: "$i" } },
+        .Float(f) => {
+            if f64_is_finite(f) {
+                std.json.Value.Number { value: std.json.Number { text: format_f64_hcl(f) } }
+            } else {
+                std.json.Value.Null
+            }
+        },
+        .Str(s) => std.json.Value.Str { value: s.clone() },
+        .Array(xs) => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..xs.len() {
+                items.push(xs[i].to_json_value())
+            }
+            std.json.Value.List { items: move items }
+        },
+        .Object(o) => {
+            let builder: std.json.ObjectBuilder = std.json.object()
+            let ks: [str] = o.keys_view()
+            let vs: [Value] = o.values_view()
+            for i in 0u64..ks.len {
+                let jv: std.json.Value = vs[i].to_json_value()
+                builder.push(ks[i], jv)
+            }
+            builder.finish()
+        },
+    }
+}
+
+/// Convert a `std.json.Value` into an HCL2 `Value`.
+pub fn Value.from_json_value(jv: std.json.Value) -> Value fails { EvalError } {
+    from_json_value_depth(jv, 0u64)?
+}
+
+priv fn from_json_value_depth(jv: std.json.Value, depth: u64) -> Value fails { EvalError } {
+    if depth > MAX_DEPTH {
+        fail EvalError.new(.DepthLimitExceeded, Span.zero(), "JSON nesting depth exceeded")
+    }
+    match jv {
+        .Null => Value.Null,
+        .Bool { value } => Value.Bool(value),
+        .Number { value } => {
+            let txt: view str = value.text
+            let has_float: bool = txt.contains(".") || txt.contains("e") || txt.contains("E")
+            if !has_float {
+                let parsed_i: Option<i64> = try {
+                    .Some(std.num.parse_i64(txt)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                if parsed_i is .Some(iv) {
+                    return Value.Int(iv)
+                }
+            }
+            let f: f64 = try {
+                std.num.parse_f64(txt)?
+            } catch {
+                std.Malformed { .. } => fail EvalError.new(.InvalidJson, Span.zero(), "invalid JSON number `$txt`"),
+            }
+            value_from_f64(f, Span.zero())?
+        },
+        .Str { value } => Value.Str(value.clone()),
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<Value> = Vec.with_capacity(n)
+            let sl: [std.json.Value] = items.slice(0u64, n)
+            for i in 0u64..n {
+                out.push(from_json_value_depth(sl[i], depth + 1u64)?)
+            }
+            Value.Array(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let obj: HclObject = HclObject.with_capacity(n)
+            let ks: [str] = keys.slice(0u64, n)
+            let vs: [std.json.Value] = values.slice(0u64, n)
+            for i in 0u64..n {
+                let v: Value = from_json_value_depth(vs[i], depth + 1u64)?
+                obj.insert(ks[i], move v)
+            }
+            Value.Object(move obj)
+        },
+    }
+}
+
+/// Serialize an HCL2 `Value` as a compact RFC 8259 JSON string.
+pub fn Value.to_json_str(v: Value) -> str {
+    std.json.encode(v.to_json_value())
+}
+
+/// Parse an RFC 8259 JSON string into an HCL2 `Value`.
+pub fn Value.from_json_str(s: str) -> Value fails { EvalError } {
+    let jv: std.json.Value = try {
+        std.json.decode_value_bytes(s, MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail EvalError.new(
+            .InvalidJson,
+            Span.zero(),
+            "invalid JSON at byte $at: expected $expected",
+        ),
+    }
+    Value.from_json_value(jv)?
+}

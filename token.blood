@@ -1,0 +1,134 @@
+/// Lexical token kinds and token payloads for HCL2.
+namespace hcl
+
+/// Every lexical token kind in HCL2 syntax (normal expressions, quoted templates, and heredocs).
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    // Structural / expression delimiters
+    OBrace,
+    CBrace,
+    OBrack,
+    CBrack,
+    OParen,
+    CParen,
+
+    // Operators & punctuation
+    Equal,
+    EqualOp,
+    NotEqual,
+    LessThan,
+    LessThanEq,
+    GreaterThan,
+    GreaterThanEq,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Bang,
+    And,
+    Or,
+    Question,
+    Colon,
+    DoubleColon,
+    FatArrow,
+    Comma,
+    Dot,
+    Ellipsis,
+
+    // Literals & identifiers
+    Ident,
+    NumberLit,
+
+    // Quoted strings & templates
+    OQuote,
+    CQuote,
+    QuotedLit,
+
+    // Heredocs
+    OHeredoc,
+    OHeredocIndent,
+    CHeredoc,
+    TemplateLit,
+
+    // Template control sequences
+    TemplateInterp,
+    TemplateInterpStrip,
+    TemplateControl,
+    TemplateControlStrip,
+    TemplateSeqEnd,
+    TemplateSeqEndStrip,
+
+    // Line breaks and EOF
+    Newline,
+    Eof,
+}
+
+/// A single lexed HCL2 token with its source span and optional decoded text payload.
+///
+/// For `QuotedLit` and `TemplateLit`, `text` carries the unescaped literal text.
+/// For `OHeredoc` / `OHeredocIndent` / `CHeredoc`, `text` carries the delimiter identifier.
+/// For `Ident` and `NumberLit`, `text` carries the exact lexeme.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+    pub text: str,
+}
+
+/// Human-readable description of a token kind for diagnostics.
+pub fn TokenKind.describe(kind: TokenKind) -> str {
+    match kind {
+        .OBrace => "`{`",
+        .CBrace => "`}`",
+        .OBrack => "`[`",
+        .CBrack => "`]`",
+        .OParen => "`(`",
+        .CParen => "`)`",
+        .Equal => "`=`",
+        .EqualOp => "`==`",
+        .NotEqual => "`!=`",
+        .LessThan => "`<`",
+        .LessThanEq => "`<=`",
+        .GreaterThan => "`>`",
+        .GreaterThanEq => "`>=`",
+        .Plus => "`+`",
+        .Minus => "`-`",
+        .Star => "`*`",
+        .Slash => "`/`",
+        .Percent => "`%`",
+        .Bang => "`!`",
+        .And => "`&&`",
+        .Or => "`||`",
+        .Question => "`?`",
+        .Colon => "`:`",
+        .DoubleColon => "`::`",
+        .FatArrow => "`=>`",
+        .Comma => "`,`",
+        .Dot => "`.`",
+        .Ellipsis => "`...`",
+        .Ident => "identifier",
+        .NumberLit => "number",
+        .OQuote => "`\"`",
+        .CQuote => "`\"`",
+        .QuotedLit => "string literal",
+        .OHeredoc => "`<<` heredoc",
+        .OHeredocIndent => "`<<-` heredoc",
+        .CHeredoc => "heredoc end delimiter",
+        .TemplateLit => "template literal",
+        .TemplateInterp => r#"`${`"#,
+        .TemplateInterpStrip => r#"`${~`"#,
+        .TemplateControl => "`%{`",
+        .TemplateControlStrip => "`%{~`",
+        .TemplateSeqEnd => "`}`",
+        .TemplateSeqEndStrip => "`~}`",
+        .Newline => "newline",
+        .Eof => "end of input",
+    }
+}
+
+/// Borrow the exact source slice covered by `tok` from `source`.
+@inline
+pub fn Token.lexeme(tok: Token, source: str) -> view str {
+    source[tok.span.start..tok.span.end]
+}

@@ -1,0 +1,834 @@
+/// Complete HCL2 expression, template, and body evaluator with lexical scopes,
+/// splats, `for` comprehensions, strip markers, built-ins, and custom function hooks.
+namespace hcl
+
+/// Non-capturing custom function callback registered in an evaluation `Context`.
+@derive(Copy)
+pub struct FuncDef {
+    pub handler: fn(Vec<Value>, Span) -> Result<Value, EvalError>,
+}
+
+/// Construct a `FuncDef` from a function pointer.
+pub fn FuncDef.new(handler: fn(Vec<Value>, Span) -> Result<Value, EvalError>) -> FuncDef {
+    FuncDef { handler }
+}
+
+/// Evaluation context declaring variables, custom functions, and built-in settings.
+pub struct Context {
+    priv vars: std.SecureMap<str, Value>,
+    priv funcs: std.SecureMap<str, FuncDef>,
+    pub enable_builtins: bool = true,
+    pub max_depth: u64 = MAX_DEPTH,
+}
+
+/// Create a fresh evaluation context with built-in HCL2/Terraform functions enabled.
+pub fn Context.new() -> Context {
+    Context {
+        vars: std.SecureMap.with_key<str, Value>(hcl_sip_key()),
+        funcs: std.SecureMap.with_key<str, FuncDef>(hcl_sip_key()),
+        enable_builtins: true,
+        max_depth: MAX_DEPTH,
+    }
+}
+
+/// Create an evaluation context with built-in functions disabled (only declared functions run).
+pub fn Context.without_builtins() -> Context {
+    Context {
+        vars: std.SecureMap.with_key<str, Value>(hcl_sip_key()),
+        funcs: std.SecureMap.with_key<str, FuncDef>(hcl_sip_key()),
+        enable_builtins: false,
+        max_depth: MAX_DEPTH,
+    }
+}
+
+/// Declare or overwrite a variable in `ctx`.
+pub fn Context.declare_var(mut ctx: Context, name: str, move val: Value) {
+    ctx.vars.insert(name.clone(), move val)
+}
+
+/// Borrow a declared variable from `ctx`, if present.
+pub fn Context.get_var_view(ctx: Context, name: str) -> Option<view Value> {
+    ctx.vars.get_view_str(name)
+}
+
+/// Declare or overwrite a custom function in `ctx` (takes precedence over built-ins).
+pub fn Context.declare_func(mut ctx: Context, name: str, handler: fn(Vec<Value>, Span) -> Result<Value, EvalError>) {
+    ctx.funcs.insert(name.clone(), FuncDef.new(handler))
+}
+
+/// Internal runtime lexical scope stack (avoids cloning `Context` on every `for` iteration).
+priv struct EvalState {
+    priv scopes: Vec<std.SecureMap<str, Value>>,
+    priv depth: u64,
+    priv max_depth: u64,
+}
+
+priv fn EvalState.new(max_depth: u64) -> EvalState {
+    EvalState { scopes: Vec.new(), depth: 0u64, max_depth }
+}
+
+priv fn EvalState.enter(mut st: EvalState, span: Span) fails { EvalError } {
+    if st.depth >= st.max_depth {
+        fail EvalError.new(.DepthLimitExceeded, span, "maximum evaluation depth exceeded")
+    }
+    st.depth += 1u64
+}
+
+priv fn EvalState.leave(mut st: EvalState) {
+    if st.depth > 0u64 {
+        st.depth -= 1u64
+    }
+}
+
+priv fn EvalState.lookup_var(st: EvalState, ctx: Context, name: str, span: Span) -> Value fails { EvalError } {
+    let i: u64 = st.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.scopes[i].get_cloned_str(name) is .Some(v) {
+            return move v
+        }
+    }
+    if ctx.vars.get_cloned_str(name) is .Some(v) {
+        return move v
+    }
+    fail EvalError.new(.UndefinedVar, span, "undefined variable `$name`")
+}
+
+// --- Public Evaluation Entrypoints ---
+
+/// Evaluate an HCL2 expression in `ctx`, returning a runtime `Value`.
+pub fn eval_expr(expr: Expr, ctx: Context) -> Value fails { EvalError } {
+    let st: EvalState = EvalState.new(ctx.max_depth)
+    eval_expr_inner(expr, ctx, mut st)?
+}
+
+/// Evaluate a standalone HCL2 template in `ctx` (using heredoc line-wise strip rules),
+/// returning the rendered string.
+pub fn eval_template(tmpl: Template, ctx: Context) -> str fails { EvalError } {
+    let st: EvalState = EvalState.new(ctx.max_depth)
+    let out: str = ""
+    eval_template_inner(tmpl, ctx, mut st, TemplateKind.Heredoc, Strip.None, Strip.None, mut out)?
+    move out
+}
+
+/// Recursively evaluate every attribute expression in `body` (and nested blocks),
+/// returning a `Body` whose expressions are fully reduced literals.
+pub fn eval_body(body: Body, ctx: Context) -> Body fails { EvalError } {
+    let st: EvalState = EvalState.new(ctx.max_depth)
+    eval_body_inner(body, ctx, mut st)?
+}
+
+/// Evaluate `body` into an HCL2 `Value.Object` following HCL2 JSON structure mapping:
+/// attributes map directly to keys, and blocks nest under `block_type` and their labels.
+pub fn eval_body_to_value(body: Body, ctx: Context) -> Value fails { EvalError } {
+    let st: EvalState = EvalState.new(ctx.max_depth)
+    eval_body_obj(body, ctx, mut st)?
+}
+
+// --- Body Evaluation ---
+
+priv fn eval_body_inner(body: Body, ctx: Context, mut st: EvalState) -> Body fails { EvalError } {
+    let items: Vec<Structure> = Vec.with_capacity(body.items.len())
+    for i in 0u64..body.items.len() {
+        match body.items[i] {
+            .Attribute(attr) => {
+                let val: Value = eval_expr_inner(attr.expr, ctx, mut st)?
+                items.push(Structure.Attribute(Attribute {
+                    key: attr.key.clone(),
+                    expr: val.to_expr(),
+                    span: attr.span,
+                }))
+            },
+            .Block(blk) => {
+                st.enter(blk.span)?
+                let inner: Body = eval_body_inner(blk.body, ctx, mut st)?
+                st.leave()
+                items.push(Structure.Block(Block {
+                    block_type: blk.block_type.clone(),
+                    labels: blk.labels.clone(),
+                    body: move inner,
+                    oneline: blk.oneline,
+                    span: blk.span,
+                }))
+            },
+        }
+    }
+    Body { items: move items, span: body.span }
+}
+
+priv fn insert_nested_block(mut obj: HclObject, labels: [BlockLabel], idx: u64, move leaf: Value) {
+    if idx >= labels.len {
+        return ()
+    }
+    let key: str = labels[idx].as_str_view().to_owned()
+    if idx + 1u64 == labels.len {
+        if obj.get_cloned(key) is .Some(existing) {
+            match existing {
+                .Array(xs) => {
+                    xs.push(move leaf)
+                    obj.insert(key, Value.Array(move xs))
+                },
+                other => {
+                    let arr: Vec<Value> = Vec.with_capacity(2u64)
+                    arr.push(move other)
+                    arr.push(move leaf)
+                    obj.insert(key, Value.Array(move arr))
+                },
+            }
+        } else {
+            obj.insert(key, move leaf)
+        }
+        return ()
+    }
+
+    let child: HclObject = match obj.get_cloned(key) {
+        .Some(.Object(co)) => move co,
+        _ => HclObject.new(),
+    }
+    insert_nested_block(mut child, labels, idx + 1u64, move leaf)
+    obj.insert(key, Value.Object(move child))
+}
+
+priv fn eval_body_obj(body: Body, ctx: Context, mut st: EvalState) -> Value fails { EvalError } {
+    let obj: HclObject = HclObject.new()
+    for i in 0u64..body.items.len() {
+        match body.items[i] {
+            .Attribute(attr) => {
+                let val: Value = eval_expr_inner(attr.expr, ctx, mut st)?
+                obj.insert(attr.key, move val)
+            },
+            .Block(blk) => {
+                st.enter(blk.span)?
+                let blk_val: Value = eval_body_obj(blk.body, ctx, mut st)?
+                st.leave()
+                let path: Vec<BlockLabel> = Vec.with_capacity(blk.labels.len() + 1u64)
+                path.push(BlockLabel.Ident(blk.block_type.clone()))
+                for j in 0u64..blk.labels.len() {
+                    path.push(blk.labels[j].clone())
+                }
+                insert_nested_block(mut obj, path.view_of(), 0u64, move blk_val)
+            },
+        }
+    }
+    Value.Object(move obj)
+}
+
+// --- Expression Evaluation ---
+
+priv fn eval_expr_inner(expr: Expr, ctx: Context, mut st: EvalState) -> Value fails { EvalError } {
+    let sp: Span = expr.span()
+    st.enter(sp)?
+    let res: Value = match expr {
+        .Null { .. } => Value.Null,
+        .Bool { value, .. } => Value.Bool(value),
+        .Int { value, .. } => Value.Int(value),
+        .Float { value, .. } => Value.Float(value),
+        .Str { value, .. } => Value.Str(value.clone()),
+        .StringTemplate { template, .. } => eval_template_expr(template, ctx, mut st, TemplateKind.Quoted)?,
+        .Heredoc(hb) => eval_template_expr(hb.view().template, ctx, mut st, TemplateKind.Heredoc)?,
+        .Paren { expr: inner, .. } => eval_expr_inner(inner.view(), ctx, mut st)?,
+        .Variable { name, span } => st.lookup_var(ctx, name, span)?,
+        .Tuple { items, .. } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                out.push(eval_expr_inner(items[i], ctx, mut st)?)
+            }
+            Value.Array(move out)
+        },
+        .Object { entries, .. } => {
+            let obj: HclObject = HclObject.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                let k: str = eval_object_key(entries[i].key, ctx, mut st, entries[i].span)?
+                let v: Value = eval_expr_inner(entries[i].value, ctx, mut st)?
+                obj.insert(k, move v)
+            }
+            Value.Object(move obj)
+        },
+        .Traversal { expr: base, ops, span } => {
+            let base_val: Value = eval_expr_inner(base.view(), ctx, mut st)?
+            eval_traversal(move base_val, ops.view_of(), 0u64, ctx, mut st, span)?
+        },
+        .FuncCall { name, args, expand_final, span } => {
+            eval_func_call(name, args, expand_final, ctx, mut st, span)?
+        },
+        .Conditional { cond, true_expr, false_expr, span } => {
+            let c: bool = eval_bool(cond.view(), ctx, mut st, span)?
+            if c {
+                eval_expr_inner(true_expr.view(), ctx, mut st)?
+            } else {
+                eval_expr_inner(false_expr.view(), ctx, mut st)?
+            }
+        },
+        .Unary { op, expr: inner, span } => {
+            let v: Value = eval_expr_inner(inner.view(), ctx, mut st)?
+            eval_unary(op, move v, span)?
+        },
+        .Binary { lhs, op, rhs, span } => {
+            let lv: Value = eval_expr_inner(lhs.view(), ctx, mut st)?
+            let rv: Value = eval_expr_inner(rhs.view(), ctx, mut st)?
+            eval_binary(move lv, op, move rv, span)?
+        },
+        .For(fb) => eval_for_expr(fb.view(), ctx, mut st)?,
+    }
+    st.leave()
+    move res
+}
+
+priv fn eval_bool(expr: Expr, ctx: Context, mut st: EvalState, span: Span) -> bool fails { EvalError } {
+    match eval_expr_inner(expr, ctx, mut st)? {
+        .Bool(b) => b,
+        other => fail EvalError.new(.TypeMismatch, span, "expected bool, got `${other.type_name()}`"),
+    }
+}
+
+priv fn eval_object_key(key: ObjectKey, ctx: Context, mut st: EvalState, span: Span) -> str fails { EvalError } {
+    match key {
+        .Ident(s) => s.clone(),
+        .Expr(e) => eval_key_expr(e.view(), ctx, mut st, span)?,
+    }
+}
+
+priv fn eval_key_expr(expr: Expr, ctx: Context, mut st: EvalState, span: Span) -> str fails { EvalError } {
+    match eval_expr_inner(expr, ctx, mut st)? {
+        .Str(s) => move s,
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "$i",
+        .Float(f) => format_f64_hcl(f),
+        other => fail EvalError.new(
+            .TypeMismatch,
+            span,
+            "object key must evaluate to string, bool, or number, got `${other.type_name()}`",
+        ),
+    }
+}
+
+// --- Unary & Binary Operators ---
+
+priv fn eval_unary(op: UnaryOp, move v: Value, span: Span) -> Value fails { EvalError } {
+    match (op, v) {
+        (.Not, .Bool(b)) => Value.Bool(!b),
+        (.Neg, .Int(i)) => {
+            if i == std.i64.MIN {
+                Value.Float(9223372036854775808.0)
+            } else {
+                Value.Int(-i)
+            }
+        },
+        (.Neg, .Float(f)) => value_from_f64(-f, span)?,
+        (uop, other) => fail EvalError.new(
+            .InvalidUnaryOp,
+            span,
+            "cannot apply unary `${uop.as_str()}` to `${other.type_name()}`",
+        ),
+    }
+}
+
+priv fn eval_binary(move lv: Value, op: BinaryOp, move rv: Value, span: Span) -> Value fails { EvalError } {
+    match op {
+        .Eq => return Value.Bool(values_equal(lv, rv)),
+        .NotEq => return Value.Bool(!values_equal(lv, rv)),
+        .And => {
+            match (lv, rv) {
+                (.Bool(a), .Bool(b)) => return Value.Bool(a && b),
+                (a, b) => fail EvalError.new(.InvalidBinaryOp, span, "`&&` requires bools, got `${a.type_name()}` and `${b.type_name()}`"),
+            }
+        },
+        .Or => {
+            match (lv, rv) {
+                (.Bool(a), .Bool(b)) => return Value.Bool(a || b),
+                (a, b) => fail EvalError.new(.InvalidBinaryOp, span, "`||` requires bools, got `${a.type_name()}` and `${b.type_name()}`"),
+            }
+        },
+        .Less => return Value.Bool(compare_numbers(lv, rv, span)? is .Less),
+        .LessEq => {
+            let ord: Ordering = compare_numbers(lv, rv, span)?
+            return Value.Bool(ord is .Less | .Equal)
+        },
+        .Greater => return Value.Bool(compare_numbers(lv, rv, span)? is .Greater),
+        .GreaterEq => {
+            let ord: Ordering = compare_numbers(lv, rv, span)?
+            return Value.Bool(ord is .Greater | .Equal)
+        },
+        .Plus => {
+            match (lv, rv) {
+                (.Int(a), .Int(b)) => {
+                    let sum: Option<i64> = try { .Some(a.checked_add(b)?) } catch { std.Overflow { .. } => .None }
+                    if sum is .Some(s) { return Value.Int(s) }
+                    return value_from_f64(a.to_f64() + b.to_f64(), span)?
+                },
+                (.Int(a), .Float(b)) => return value_from_f64(a.to_f64() + b, span)?,
+                (.Float(a), .Int(b)) => return value_from_f64(a + b.to_f64(), span)?,
+                (.Float(a), .Float(b)) => return value_from_f64(a + b, span)?,
+                (a, b) => fail EvalError.new(.InvalidBinaryOp, span, "`+` requires numbers, got `${a.type_name()}` and `${b.type_name()}`"),
+            }
+        },
+        .Minus => {
+            match (lv, rv) {
+                (.Int(a), .Int(b)) => {
+                    let diff: Option<i64> = try { .Some(a.checked_sub(b)?) } catch { std.Overflow { .. } => .None }
+                    if diff is .Some(d) { return Value.Int(d) }
+                    return value_from_f64(a.to_f64() - b.to_f64(), span)?
+                },
+                (.Int(a), .Float(b)) => return value_from_f64(a.to_f64() - b, span)?,
+                (.Float(a), .Int(b)) => return value_from_f64(a - b.to_f64(), span)?,
+                (.Float(a), .Float(b)) => return value_from_f64(a - b, span)?,
+                (a, b) => fail EvalError.new(.InvalidBinaryOp, span, "`-` requires numbers, got `${a.type_name()}` and `${b.type_name()}`"),
+            }
+        },
+        .Mul => {
+            match (lv, rv) {
+                (.Int(a), .Int(b)) => {
+                    let prod: Option<i64> = try { .Some(a.checked_mul(b)?) } catch { std.Overflow { .. } => .None }
+                    if prod is .Some(p) { return Value.Int(p) }
+                    return value_from_f64(a.to_f64() * b.to_f64(), span)?
+                },
+                (.Int(a), .Float(b)) => return value_from_f64(a.to_f64() * b, span)?,
+                (.Float(a), .Int(b)) => return value_from_f64(a * b.to_f64(), span)?,
+                (.Float(a), .Float(b)) => return value_from_f64(a * b, span)?,
+                (a, b) => fail EvalError.new(.InvalidBinaryOp, span, "`*` requires numbers, got `${a.type_name()}` and `${b.type_name()}`"),
+            }
+        },
+        .Div => {
+            let af: f64 = match lv {
+                .Int(a) => a.to_f64(),
+                .Float(a) => a,
+                other => fail EvalError.new(.InvalidBinaryOp, span, "`/` requires numbers, got `${other.type_name()}`"),
+            }
+            let bf: f64 = match rv {
+                .Int(b) => b.to_f64(),
+                .Float(b) => b,
+                other => fail EvalError.new(.InvalidBinaryOp, span, "`/` requires numbers, got `${other.type_name()}`"),
+            }
+            if bf == 0.0 {
+                fail EvalError.new(.DivisionByZero, span, "division by zero")
+            }
+            return value_from_f64(af / bf, span)?
+        },
+        .Mod => {
+            match (lv, rv) {
+                (.Int(a), .Int(b)) => {
+                    if b == 0 {
+                        fail EvalError.new(.DivisionByZero, span, "modulo by zero")
+                    }
+                    if a == std.i64.MIN && b == -1 {
+                        return Value.Int(0)
+                    }
+                    return Value.Int(a % b)
+                },
+                (.Int(a), .Float(b)) => {
+                    if b == 0.0 { fail EvalError.new(.DivisionByZero, span, "modulo by zero") }
+                    return value_from_f64(f64_rem(a.to_f64(), b), span)?
+                },
+                (.Float(a), .Int(b)) => {
+                    if b == 0 { fail EvalError.new(.DivisionByZero, span, "modulo by zero") }
+                    return value_from_f64(f64_rem(a, b.to_f64()), span)?
+                },
+                (.Float(a), .Float(b)) => {
+                    if b == 0.0 { fail EvalError.new(.DivisionByZero, span, "modulo by zero") }
+                    return value_from_f64(f64_rem(a, b), span)?
+                },
+                (a, b) => fail EvalError.new(.InvalidBinaryOp, span, "`%` requires numbers, got `${a.type_name()}` and `${b.type_name()}`"),
+            }
+        },
+    }
+}
+
+// --- Traversals & Splats ---
+
+priv fn eval_traversal(move value: Value, ops: [TraversalOp], start_idx: u64, ctx: Context, mut st: EvalState, span: Span) -> Value fails { EvalError } {
+    let cur: Value = move value
+    let idx: u64 = start_idx
+    while idx < ops.len {
+        match ops[idx] {
+            .GetAttr(name) => {
+                cur = eval_object_lookup(cur, name, span)?
+                idx += 1u64
+            },
+            .LegacyIndex(i) => {
+                cur = eval_array_lookup(cur, i, span)?
+                idx += 1u64
+            },
+            .Index(expr_box) => {
+                let key_val: Value = eval_expr_inner(expr_box.view(), ctx, mut st)?
+                cur = match key_val {
+                    .Str(k) => eval_object_lookup(cur, k, span)?,
+                    .Int(i) => {
+                        if i < 0 {
+                            fail EvalError.new(.IndexOutOfBounds, span, "negative array index $i")
+                        }
+                        eval_array_lookup(cur, i.to_u64(), span)?
+                    },
+                    other => fail EvalError.new(
+                        .TypeMismatch,
+                        span,
+                        "index must be string or non-negative integer, got `${other.type_name()}`",
+                    ),
+                }
+                idx += 1u64
+            },
+            .AttrSplat => {
+                // Consume only immediately following `GetAttr` steps for the splat.
+                let splat_start: u64 = idx + 1u64
+                let splat_end: u64 = splat_start
+                while splat_end < ops.len {
+                    if ops[splat_end] is .GetAttr(_) {
+                        splat_end += 1u64
+                    } else {
+                        break
+                    }
+                }
+                cur = eval_splat(move cur, ops[splat_start..splat_end], ctx, mut st, span)?
+                idx = splat_end
+            },
+            .FullSplat => {
+                // Consume ALL remaining traversal steps for the splat.
+                let splat_start: u64 = idx + 1u64
+                cur = eval_splat(move cur, ops[splat_start..ops.len], ctx, mut st, span)?
+                idx = ops.len
+            },
+        }
+    }
+    move cur
+}
+
+priv fn eval_splat(move value: Value, tail_ops: [TraversalOp], ctx: Context, mut st: EvalState, span: Span) -> Value fails { EvalError } {
+    match value {
+        .Null => Value.Array(Vec.new()),
+        .Array(xs) => {
+            let out: Vec<Value> = Vec.with_capacity(xs.len())
+            for item in move xs {
+                out.push(eval_traversal(move item, tail_ops, 0u64, ctx, mut st, span)?)
+            }
+            Value.Array(move out)
+        },
+        other => {
+            let out: Vec<Value> = Vec.with_capacity(1u64)
+            out.push(eval_traversal(move other, tail_ops, 0u64, ctx, mut st, span)?)
+            Value.Array(move out)
+        },
+    }
+}
+
+priv fn eval_array_lookup(val: Value, index: u64, span: Span) -> Value fails { EvalError } {
+    match val {
+        .Array(xs) => {
+            if index < xs.len() {
+                xs[index].clone()
+            } else {
+                fail EvalError.new(.IndexOutOfBounds, span, "index $index out of bounds for tuple of length ${xs.len()}")
+            }
+        },
+        other => fail EvalError.new(.TypeMismatch, span, "cannot index `${other.type_name()}` by integer"),
+    }
+}
+
+priv fn eval_object_lookup(val: Value, key: str, span: Span) -> Value fails { EvalError } {
+    match val {
+        .Object(o) => {
+            if o.get_cloned(key) is .Some(v) {
+                move v
+            } else {
+                fail EvalError.new(.NoSuchKey, span, "object has no key `$key`")
+            }
+        },
+        other => fail EvalError.new(.TypeMismatch, span, "cannot access attribute `$key` on `${other.type_name()}`"),
+    }
+}
+
+// --- Function Calls (including lazy `try(...)` and `can(...)`) ---
+
+priv fn eval_func_call(name: FuncName, args: Vec<Expr>, expand_final: bool, ctx: Context, mut st: EvalState, span: Span) -> Value fails { EvalError } {
+    let full_name: str = name.full_name()
+
+    // Special lazy built-in forms `try(...)` and `can(...)` (unless overridden in `ctx`).
+    if ctx.enable_builtins && !ctx.funcs.contains_str(full_name) && !expand_final {
+        if full_name == "try" {
+            if args.is_empty() {
+                fail EvalError.new(.FuncError, span, "`try` requires at least 1 argument")
+            }
+            for i in 0u64..args.len() {
+                let attempt: Option<Value> = try {
+                    .Some(eval_expr_inner(args[i], ctx, mut st)?)
+                } catch {
+                    EvalError { .. } => .None,
+                }
+                if attempt is .Some(v) {
+                    return move v
+                }
+            }
+            fail EvalError.new(.FuncError, span, "all `try` fallback expressions failed")
+        }
+        if full_name == "can" {
+            if args.len() != 1u64 {
+                fail EvalError.new(.FuncError, span, "`can` expects 1 argument, got ${args.len()}")
+            }
+            let ok: bool = try {
+                let _ = eval_expr_inner(args[0u64], ctx, mut st)?
+                true
+            } catch {
+                EvalError { .. } => false,
+            }
+            return Value.Bool(ok)
+        }
+    }
+
+    let eval_args: Vec<Value> = Vec.with_capacity(args.len())
+    let n: u64 = args.len()
+    for i in 0u64..n {
+        if expand_final && i + 1u64 == n {
+            match eval_expr_inner(args[i], ctx, mut st)? {
+                .Array(xs) => {
+                    for x in move xs {
+                        eval_args.push(move x)
+                    }
+                },
+                other => fail EvalError.new(
+                    .TypeMismatch,
+                    span,
+                    "cannot expand non-list value of type `${other.type_name()}` with `...`",
+                ),
+            }
+        } else {
+            eval_args.push(eval_expr_inner(args[i], ctx, mut st)?)
+        }
+    }
+
+    if ctx.funcs.get_view_str(full_name) is .Some(fdef) {
+        let h: fn(Vec<Value>, Span) -> Result<Value, EvalError> = fdef.handler
+        let res: Result<Value, EvalError> = h(eval_args, span)
+        match res {
+            .Ok(v) => return v.clone(),
+            .Err(e) => fail e.clone(),
+        }
+    }
+
+    if ctx.enable_builtins {
+        if call_builtin(full_name, move eval_args, span)? is .Some(val) {
+            return move val
+        }
+    }
+
+    fail EvalError.new(.UndefinedFunc, span, "undefined function `$full_name`")
+}
+
+// --- `for` Expressions ---
+
+priv fn eval_collection_pairs(expr: Expr, ctx: Context, mut st: EvalState, span: Span) -> Vec<(Value, Value)> fails { EvalError } {
+    match eval_expr_inner(expr, ctx, mut st)? {
+        .Array(xs) => {
+            let pairs: Vec<(Value, Value)> = Vec.with_capacity(xs.len())
+            let i: u64 = 0u64
+            for x in move xs {
+                pairs.push((Value.Int(i.to_i64()), move x))
+                i += 1u64
+            }
+            move pairs
+        },
+        .Object(o) => {
+            // HCL2 spec requires visiting object keys in lexicographic order.
+            let ks: Vec<str> = o.sorted_keys()
+            let pairs: Vec<(Value, Value)> = Vec.with_capacity(ks.len())
+            for i in 0u64..ks.len() {
+                if o.get_cloned(ks[i]) is .Some(v) {
+                    pairs.push((Value.Str(ks[i].clone()), move v))
+                }
+            }
+            move pairs
+        },
+        other => fail EvalError.new(.TypeMismatch, span, "cannot iterate over `${other.type_name()}` in `for`"),
+    }
+}
+
+priv fn eval_for_expr(fe: ForExpr, ctx: Context, mut st: EvalState) -> Value fails { EvalError } {
+    let pairs: Vec<(Value, Value)> = eval_collection_pairs(fe.collection.view(), ctx, mut st, fe.span)?
+
+    if fe.is_object {
+        let .Some(key_expr_box) = fe.key_expr else {
+            fail EvalError.new(.TypeMismatch, fe.span, "object `for` expression missing key expression")
+        }
+        let result: HclObject = HclObject.with_capacity(pairs.len())
+        for pair in move pairs {
+            let (k_val, v_val): (Value, Value) = move pair
+            let frame: std.SecureMap<str, Value> = std.SecureMap.with_key<str, Value>(hcl_sip_key())
+            if fe.key_var is .Some(kv_name) {
+                frame.insert(kv_name.clone(), move k_val)
+            }
+            frame.insert(fe.value_var.clone(), move v_val)
+            st.scopes.push(move frame)
+
+            let keep: bool = match fe.cond {
+                .Some(cb) => eval_bool(cb.view(), ctx, mut st, fe.span)?,
+                .None => true,
+            }
+            if keep {
+                let out_key: str = eval_key_expr(key_expr_box.view(), ctx, mut st, fe.span)?
+                let out_val: Value = eval_expr_inner(fe.value_expr.view(), ctx, mut st)?
+                if fe.grouping {
+                    result.push_grouped(out_key, move out_val)
+                } else {
+                    if result.contains(out_key) {
+                        let _ = st.scopes.pop() catch { NotFound {} => std.SecureMap.with_key<str, Value>(hcl_sip_key()) }
+                        fail EvalError.new(.DuplicateKey, fe.span, "duplicate key `$out_key` in object `for` expression")
+                    }
+                    result.insert(out_key, move out_val)
+                }
+            }
+            let _ = st.scopes.pop() catch { NotFound {} => std.SecureMap.with_key<str, Value>(hcl_sip_key()) }
+        }
+        Value.Object(move result)
+    } else {
+        let result: Vec<Value> = Vec.with_capacity(pairs.len())
+        for pair in move pairs {
+            let (k_val, v_val): (Value, Value) = move pair
+            let frame: std.SecureMap<str, Value> = std.SecureMap.with_key<str, Value>(hcl_sip_key())
+            if fe.key_var is .Some(kv_name) {
+                frame.insert(kv_name.clone(), move k_val)
+            }
+            frame.insert(fe.value_var.clone(), move v_val)
+            st.scopes.push(move frame)
+
+            let keep: bool = match fe.cond {
+                .Some(cb) => eval_bool(cb.view(), ctx, mut st, fe.span)?,
+                .None => true,
+            }
+            if keep {
+                let out_val: Value = eval_expr_inner(fe.value_expr.view(), ctx, mut st)?
+                result.push(move out_val)
+            }
+            let _ = st.scopes.pop() catch { NotFound {} => std.SecureMap.with_key<str, Value>(hcl_sip_key()) }
+        }
+        Value.Array(move result)
+    }
+}
+
+// --- Template Evaluation (Quoted vs Heredoc Strip Semantics & Interpolation Unwrapping) ---
+
+@derive(Copy, Eq)
+priv enum TemplateKind {
+    Quoted,
+    Heredoc,
+}
+
+priv fn eval_template_expr(tmpl: Template, ctx: Context, mut st: EvalState, kind: TemplateKind) -> Value fails { EvalError } {
+    // HCL2 template interpolation unwrapping: a template with a single interpolation and no
+    // surrounding literals or directives evaluates directly to the inner expression's typed Value.
+    if tmpl.elements.len() == 1u64 {
+        match tmpl.elements[0u64] {
+            .Interpolation { expr, .. } => {
+                return eval_expr_inner(expr.view(), ctx, mut st)?
+            },
+            _ => {},
+        }
+    }
+    let out: str = ""
+    eval_template_inner(tmpl, ctx, mut st, kind, Strip.None, Strip.None, mut out)?
+    Value.Str(move out)
+}
+
+priv fn eval_template_inner(
+    tmpl: Template,
+    ctx: Context,
+    mut st: EvalState,
+    kind: TemplateKind,
+    prev_strip: Strip,
+    next_strip: Strip,
+    mut out: str,
+) fails { EvalError } {
+    let n: u64 = tmpl.elements.len()
+    for i in 0u64..n {
+        let p_strip: Strip = if i == 0u64 {
+            prev_strip
+        } else {
+            tmpl.elements[i - 1u64].trailing_strip()
+        }
+        let n_strip: Strip = if i + 1u64 == n {
+            next_strip
+        } else {
+            tmpl.elements[i + 1u64].leading_strip()
+        }
+        match tmpl.elements[i] {
+            .Literal(lit) => {
+                out.push(strip_template_literal(lit, kind, p_strip, n_strip))
+            },
+            .Interpolation { expr, .. } => {
+                let v: Value = eval_expr_inner(expr.view(), ctx, mut st)?
+                out.push(v.to_template_str())
+            },
+            .If { cond, true_body, false_body, if_strip, else_strip, endif_strip, span } => {
+                st.enter(span)?
+                if eval_bool(cond.view(), ctx, mut st, span)? {
+                    let tb_next: Strip = if false_body.is_some() { else_strip } else { endif_strip }
+                    eval_template_inner(true_body, ctx, mut st, kind, if_strip, tb_next, mut out)?
+                } else if false_body is .Some(fb) {
+                    eval_template_inner(fb, ctx, mut st, kind, else_strip, endif_strip, mut out)?
+                }
+                st.leave()
+            },
+            .For { key_var, value_var, collection, body, for_strip, endfor_strip, span } => {
+                st.enter(span)?
+                let pairs: Vec<(Value, Value)> = eval_collection_pairs(collection.view(), ctx, mut st, span)?
+                for pair in move pairs {
+                    let (k_val, v_val): (Value, Value) = move pair
+                    let frame: std.SecureMap<str, Value> = std.SecureMap.with_key<str, Value>(hcl_sip_key())
+                    if key_var is .Some(kv_name) {
+                        frame.insert(kv_name.clone(), move k_val)
+                    }
+                    frame.insert(value_var.clone(), move v_val)
+                    st.scopes.push(move frame)
+                    eval_template_inner(body, ctx, mut st, kind, for_strip, endfor_strip, mut out)?
+                    let _ = st.scopes.pop() catch { NotFound {} => std.SecureMap.with_key<str, Value>(hcl_sip_key()) }
+                }
+                st.leave()
+            },
+        }
+    }
+}
+
+/// Strip leading/trailing whitespace on a template literal adjacent to `~` markers,
+/// following exact `hclsyntax` / `hcl-rs` rules:
+/// - `Quoted`: strips all adjacent Unicode whitespace including newlines.
+/// - `Heredoc`: strips only whitespace on the adjacent line (including its single line break).
+priv fn strip_template_literal(lit: str, kind: TemplateKind, prev_strip: Strip, next_strip: Strip) -> str {
+    let cur: str = lit.clone()
+
+    if prev_strip.strip_end() {
+        let trimmed: str = trim_unicode_start(cur)
+        let trim_bytes: u64 = cur.len() - trimmed.len()
+        let cut: u64 = match kind {
+            .Quoted => trim_bytes,
+            .Heredoc => {
+                let first_line_end: u64 = try {
+                    cur.find("\n")? + 1u64
+                } catch {
+                    NotFound {} => cur.len(),
+                }
+                if trim_bytes < first_line_end { trim_bytes } else { first_line_end }
+            },
+        }
+        cur = cur[cut..cur.len()].clone()
+    }
+
+    if next_strip.strip_start() {
+        let trimmed: str = trim_unicode_end(cur)
+        let trim_end_len: u64 = trimmed.len()
+        let end: u64 = match kind {
+            .Quoted => trim_end_len,
+            .Heredoc => {
+                let without_lf: view str = if cur.ends_with("\n") {
+                    cur[0u64..cur.len() - 1u64]
+                } else {
+                    cur[0u64..cur.len()]
+                }
+                let last_line_start: u64 = try {
+                    without_lf.rfind("\n")? + 1u64
+                } catch {
+                    NotFound {} => 0u64,
+                }
+                if trim_end_len > last_line_start { trim_end_len } else { last_line_start }
+            },
+        }
+        cur = cur[0u64..end].clone()
+    }
+
+    move cur
+}

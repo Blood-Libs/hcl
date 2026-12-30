@@ -1,0 +1,1597 @@
+/// Complete recursive-descent and precedence-climbing parser for HCL2 bodies,
+/// expressions, templates, and indented heredocs (`<<-`), with anti-DoS depth limiting.
+namespace hcl
+
+/// Deterministic SipHash key for pure (`caps: []`) HashDoS-resistant maps in parser & evaluator.
+priv fn hcl_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x48u8, 0x43u8, 0x4Cu8, 0x32u8, 0x2Du8, 0x42u8, 0x4Cu8, 0x4Fu8,
+        0x4Fu8, 0x44u8, 0x2Du8, 0x56u8, 0x30u8, 0x32u8, 0x36u8, 0x9Au8,
+    ])
+}
+
+/// Internal token-stream parser cursor.
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv depth: u64,
+    priv max_depth: u64,
+}
+
+priv fn Parser.new(move tokens: Vec<Token>, max_depth: u64) -> Parser {
+    Parser { tokens: move tokens, pos: 0u64, depth: 0u64, max_depth }
+}
+
+/// Parse an HCL2 configuration file body (`attributes` and `blocks`).
+pub fn parse_body(source: str) -> Body fails { ParseError } {
+    parse_body_with_options(source, ParseOptions.default())?
+}
+
+/// Parse an HCL2 configuration file body with explicit safety limits.
+pub fn parse_body_with_options(source: str, options: ParseOptions) -> Body fails { ParseError } {
+    let tokens: Vec<Token> = lex_with_options(source, options)?
+    let p: Parser = Parser.new(move tokens, options.max_depth)
+    let body: Body = parse_body_items(mut p, false)?
+    skip_newlines(mut p)
+    if !is_at_kind(p, .Eof) {
+        let tok: view Token = cur_tok(p)
+        fail ParseError.new(
+            .TrailingTokens,
+            tok.span,
+            "unexpected ${tok.kind.describe()} at end of body",
+        )
+    }
+    move body
+}
+
+/// Parse a standalone HCL2 expression.
+pub fn parse_expr(source: str) -> Expr fails { ParseError } {
+    parse_expr_with_options(source, ParseOptions.default())?
+}
+
+/// Parse a standalone HCL2 expression with explicit safety limits.
+pub fn parse_expr_with_options(source: str, options: ParseOptions) -> Expr fails { ParseError } {
+    let tokens: Vec<Token> = lex_with_options(source, options)?
+    let p: Parser = Parser.new(move tokens, options.max_depth)
+    skip_newlines(mut p)
+    let expr: Expr = parse_expr_inner(mut p, false)?
+    skip_newlines(mut p)
+    if !is_at_kind(p, .Eof) {
+        let tok: view Token = cur_tok(p)
+        fail ParseError.new(
+            .TrailingTokens,
+            tok.span,
+            "unexpected ${tok.kind.describe()} after expression",
+        )
+    }
+    move expr
+}
+
+/// Parse a standalone raw HCL2 template (not wrapped in quotes or heredoc markers).
+pub fn parse_template(source: str) -> Template fails { ParseError } {
+    parse_template_with_options(source, ParseOptions.default())?
+}
+
+/// Parse a standalone raw HCL2 template with explicit safety limits.
+pub fn parse_template_with_options(source: str, options: ParseOptions) -> Template fails { ParseError } {
+    let tokens: Vec<Token> = lex_template_with_options(source, options)?
+    let p: Parser = Parser.new(move tokens, options.max_depth)
+    let tmpl: Template = parse_template_until(mut p, TemplateEnd.Eof)?
+    if !is_at_kind(p, .Eof) {
+        let tok: view Token = cur_tok(p)
+        fail ParseError.new(
+            .TrailingTokens,
+            tok.span,
+            "unexpected ${tok.kind.describe()} in template",
+        )
+    }
+    move tmpl
+}
+
+// --- Parser cursor helpers ---
+
+@inline
+priv fn cur_tok(p: Parser) -> view Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1u64]
+    }
+}
+
+@inline
+priv fn cur_kind(p: Parser) -> TokenKind {
+    cur_tok(p).kind
+}
+
+@inline
+priv fn cur_span(p: Parser) -> Span {
+    cur_tok(p).span
+}
+
+@inline
+priv fn is_at_kind(p: Parser, kind: TokenKind) -> bool {
+    cur_kind(p) == kind
+}
+
+@inline
+priv fn peek_kind_at(p: Parser, offset: u64) -> TokenKind {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx].kind
+    } else {
+        TokenKind.Eof
+    }
+}
+
+@inline
+priv fn advance(mut p: Parser) {
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+}
+
+@inline
+priv fn skip_newlines(mut p: Parser) {
+    while is_at_kind(p, .Newline) {
+        advance(mut p)
+    }
+}
+
+@inline
+priv fn skip_ws_if(mut p: Parser, allow_newlines: bool) {
+    if allow_newlines {
+        skip_newlines(mut p)
+    }
+}
+
+@inline
+priv fn enter_depth(mut p: Parser, span: Span) fails { ParseError } {
+    if p.depth >= p.max_depth {
+        fail ParseError.new(.DepthLimitExceeded, span, "maximum nesting depth exceeded")
+    }
+    p.depth += 1u64
+}
+
+@inline
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn expect_kind(mut p: Parser, want: TokenKind) -> Span fails { ParseError } {
+    let tok: view Token = cur_tok(p)
+    if tok.kind == want {
+        let sp: Span = tok.span
+        advance(mut p)
+        return sp
+    }
+    let kind: ParseErrorKind = if tok.kind is .Eof { .UnexpectedEof } else { .UnexpectedToken }
+    fail ParseError.new(kind, tok.span, "expected ${want.describe()}, found ${tok.kind.describe()}")
+}
+
+priv fn expect_ident(mut p: Parser) -> (str, Span) fails { ParseError } {
+    let tok: view Token = cur_tok(p)
+    if tok.kind is .Ident {
+        let name: str = tok.text.clone()
+        let sp: Span = tok.span
+        advance(mut p)
+        return (move name, sp)
+    }
+    let kind: ParseErrorKind = if tok.kind is .Eof { .UnexpectedEof } else { .UnexpectedToken }
+    fail ParseError.new(kind, tok.span, "expected identifier, found ${tok.kind.describe()}")
+}
+
+// --- Body & Block Parsing ---
+
+priv fn parse_body_items(mut p: Parser, inside_block: bool) -> Body fails { ParseError } {
+    skip_newlines(mut p)
+    let start_span: Span = cur_span(p)
+    let items: Vec<Structure> = Vec.new()
+    let seen_attrs: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(hcl_sip_key())
+    let end_span: Span = start_span
+
+    while true {
+        skip_newlines(mut p)
+        let k: TokenKind = cur_kind(p)
+        if k is .Eof {
+            break
+        }
+        if inside_block && k is .CBrace {
+            break
+        }
+        let item_start: Span = cur_span(p)
+        let (ident, ident_span): (str, Span) = expect_ident(mut p)?
+
+        let next_k: TokenKind = cur_kind(p)
+        if next_k is .Equal {
+            if seen_attrs.contains_str(ident) {
+                fail ParseError.new(
+                    .DuplicateAttribute,
+                    ident_span,
+                    "duplicate attribute `$ident` in body",
+                )
+            }
+            seen_attrs.insert(ident.clone(), true)
+            advance(mut p)
+            let expr: Expr = parse_expr_inner(mut p, false)?
+            let sp: Span = Span.merge(item_start, expr.span())
+            end_span = sp
+            items.push(Structure.Attribute(Attribute { key: move ident, expr: move expr, span: sp }))
+            require_structure_end(mut p, inside_block)?
+        } else if next_k is .OBrace | .Ident | .OQuote {
+            let labels: Vec<BlockLabel> = Vec.new()
+            while cur_kind(p) is .Ident | .OQuote {
+                if cur_kind(p) is .Ident {
+                    let lbl: str = cur_tok(p).text.clone()
+                    advance(mut p)
+                    labels.push(BlockLabel.Ident(move lbl))
+                } else {
+                    let lbl: str = parse_plain_quoted_string(mut p)?
+                    labels.push(BlockLabel.Str(move lbl))
+                }
+            }
+            let (body, oneline, close_span): (Body, bool, Span) = parse_block_body(mut p)?
+            let sp: Span = Span.merge(item_start, close_span)
+            end_span = sp
+            items.push(Structure.Block(Block {
+                block_type: move ident,
+                labels: move labels,
+                body: move body,
+                oneline,
+                span: sp,
+            }))
+            require_structure_end(mut p, inside_block)?
+        } else {
+            let tok: view Token = cur_tok(p)
+            let ek: ParseErrorKind = if tok.kind is .Eof { .UnexpectedEof } else { .UnexpectedToken }
+            fail ParseError.new(
+                ek,
+                tok.span,
+                "expected `=`, `{`, or block label after `$ident`, found ${tok.kind.describe()}",
+            )
+        }
+    }
+
+    let body_span: Span = if items.is_empty() {
+        start_span
+    } else {
+        Span.merge(start_span, end_span)
+    }
+    Body { items: move items, span: body_span }
+}
+
+priv fn require_structure_end(mut p: Parser, inside_block: bool) fails { ParseError } {
+    let k: TokenKind = cur_kind(p)
+    if k is .Newline {
+        advance(mut p)
+        return ()
+    }
+    if k is .Eof {
+        return ()
+    }
+    if inside_block && k is .CBrace {
+        return ()
+    }
+    let tok: view Token = cur_tok(p)
+    fail ParseError.new(
+        .UnexpectedToken,
+        tok.span,
+        "expected newline after body item, found ${tok.kind.describe()}",
+    )
+}
+
+/// Parse a plain quoted string literal (no template interpolations or directives) for block labels.
+priv fn parse_plain_quoted_string(mut p: Parser) -> str fails { ParseError } {
+    let _ = expect_kind(mut p, .OQuote)?
+    let out: str = ""
+    while !is_at_kind(p, .CQuote) {
+        let tok: view Token = cur_tok(p)
+        if tok.kind is .QuotedLit {
+            out.push(tok.text)
+            advance(mut p)
+        } else {
+            fail ParseError.new(
+                .UnexpectedToken,
+                tok.span,
+                "block label string cannot contain template sequences",
+            )
+        }
+    }
+    let _ = expect_kind(mut p, .CQuote)?
+    move out
+}
+
+priv fn parse_block_body(mut p: Parser) -> (Body, bool, Span) fails { ParseError } {
+    let open_span: Span = expect_kind(mut p, .OBrace)?
+    enter_depth(mut p, open_span)?
+
+    if is_at_kind(p, .CBrace) {
+        let close_span: Span = cur_span(p)
+        advance(mut p)
+        leave_depth(mut p)
+        return (Body { items: Vec.new(), span: Span.merge(open_span, close_span) }, false, close_span)
+    }
+
+    if is_at_kind(p, .Newline) {
+        advance(mut p)
+        let body: Body = parse_body_items(mut p, true)?
+        let close_span: Span = expect_kind(mut p, .CBrace)?
+        leave_depth(mut p)
+        return (move body, false, close_span)
+    }
+
+    // One-line block: `block { attr = expr }`
+    let attr_start: Span = cur_span(p)
+    let (key, _): (str, Span) = expect_ident(mut p)?
+    let _ = expect_kind(mut p, .Equal)?
+    let expr: Expr = parse_expr_inner(mut p, false)?
+    let attr_span: Span = Span.merge(attr_start, expr.span())
+    let close_span: Span = expect_kind(mut p, .CBrace)?
+    leave_depth(mut p)
+
+    let items: Vec<Structure> = Vec.with_capacity(1u64)
+    items.push(Structure.Attribute(Attribute { key: move key, expr: move expr, span: attr_span }))
+    let body: Body = Body { items: move items, span: Span.merge(open_span, close_span) }
+    (move body, true, close_span)
+}
+
+// --- Expression Parsing (Ternary -> Binary Precedence Climbing -> Unary -> Postfix -> Primary) ---
+
+priv fn parse_expr_inner(mut p: Parser, allow_newlines: bool) -> Expr fails { ParseError } {
+    let cond: Expr = parse_binary(mut p, 1u8, allow_newlines)?
+
+    let saved: u64 = p.pos
+    skip_ws_if(mut p, allow_newlines)
+    if is_at_kind(p, .Question) {
+        let q_span: Span = cur_span(p)
+        enter_depth(mut p, q_span)?
+        advance(mut p)
+        skip_ws_if(mut p, allow_newlines)
+        let true_expr: Expr = parse_expr_inner(mut p, allow_newlines)?
+        skip_ws_if(mut p, allow_newlines)
+        let _ = expect_kind(mut p, .Colon)?
+        skip_ws_if(mut p, allow_newlines)
+        let false_expr: Expr = parse_expr_inner(mut p, allow_newlines)?
+        leave_depth(mut p)
+        let sp: Span = Span.merge(cond.span(), false_expr.span())
+        return Expr.Conditional {
+            cond: Box.new(move cond),
+            true_expr: Box.new(move true_expr),
+            false_expr: Box.new(move false_expr),
+            span: sp,
+        }
+    }
+    p.pos = saved
+    move cond
+}
+
+priv fn token_to_binary_op(k: TokenKind) -> Option<BinaryOp> {
+    match k {
+        .Or => .Some(.Or),
+        .And => .Some(.And),
+        .EqualOp => .Some(.Eq),
+        .NotEqual => .Some(.NotEq),
+        .LessThan => .Some(.Less),
+        .LessThanEq => .Some(.LessEq),
+        .GreaterThan => .Some(.Greater),
+        .GreaterThanEq => .Some(.GreaterEq),
+        .Plus => .Some(.Plus),
+        .Minus => .Some(.Minus),
+        .Star => .Some(.Mul),
+        .Slash => .Some(.Div),
+        .Percent => .Some(.Mod),
+        _ => .None,
+    }
+}
+
+priv fn parse_binary(mut p: Parser, min_prec: u8, allow_newlines: bool) -> Expr fails { ParseError } {
+    let lhs: Expr = parse_unary(mut p, allow_newlines)?
+    let chain_count: u64 = 0u64
+
+    while true {
+        let saved: u64 = p.pos
+        skip_ws_if(mut p, allow_newlines)
+        let .Some(op) = token_to_binary_op(cur_kind(p)) else {
+            p.pos = saved
+            break
+        }
+        let prec: u8 = op.precedence()
+        if prec < min_prec {
+            p.pos = saved
+            break
+        }
+        let op_span: Span = cur_span(p)
+        chain_count += 1u64
+        if chain_count > p.max_depth {
+            fail ParseError.new(
+                .DepthLimitExceeded,
+                op_span,
+                "maximum chained binary operator depth exceeded",
+            )
+        }
+        advance(mut p)
+        skip_ws_if(mut p, allow_newlines)
+        let rhs: Expr = parse_binary(mut p, prec + 1u8, allow_newlines)?
+        let sp: Span = Span.merge(lhs.span(), rhs.span())
+        lhs = Expr.Binary {
+            lhs: Box.new(move lhs),
+            op,
+            rhs: Box.new(move rhs),
+            span: sp,
+        }
+    }
+
+    move lhs
+}
+
+priv fn parse_unary(mut p: Parser, allow_newlines: bool) -> Expr fails { ParseError } {
+    let k: TokenKind = cur_kind(p)
+    if k is .Bang {
+        let op_span: Span = cur_span(p)
+        enter_depth(mut p, op_span)?
+        advance(mut p)
+        skip_ws_if(mut p, allow_newlines)
+        let operand: Expr = parse_unary(mut p, allow_newlines)?
+        leave_depth(mut p)
+        let sp: Span = Span.merge(op_span, operand.span())
+        return Expr.Unary { op: .Not, expr: Box.new(move operand), span: sp }
+    }
+    if k is .Minus {
+        let op_span: Span = cur_span(p)
+        advance(mut p)
+        skip_ws_if(mut p, allow_newlines)
+        if is_at_kind(p, .NumberLit) {
+            let num_tok_text: str = cur_tok(p).text.clone()
+            let num_span: Span = cur_span(p)
+            advance(mut p)
+            let sp: Span = Span.merge(op_span, num_span)
+            let lit: Expr = parse_number_value(num_tok_text, true, sp)?
+            return parse_postfix_tail(mut p, move lit, allow_newlines)?
+        }
+        enter_depth(mut p, op_span)?
+        let operand: Expr = parse_unary(mut p, allow_newlines)?
+        leave_depth(mut p)
+        let sp: Span = Span.merge(op_span, operand.span())
+        return Expr.Unary { op: .Neg, expr: Box.new(move operand), span: sp }
+    }
+    parse_postfix(mut p, allow_newlines)?
+}
+
+priv fn parse_postfix(mut p: Parser, allow_newlines: bool) -> Expr fails { ParseError } {
+    let base: Expr = parse_primary(mut p, allow_newlines)?
+    parse_postfix_tail(mut p, move base, allow_newlines)?
+}
+
+priv fn parse_postfix_tail(mut p: Parser, move base: Expr, allow_newlines: bool) -> Expr fails { ParseError } {
+    let ops: Vec<TraversalOp> = Vec.new()
+    let end_span: Span = base.span()
+
+    while true {
+        let saved: u64 = p.pos
+        skip_ws_if(mut p, allow_newlines)
+        let k: TokenKind = cur_kind(p)
+        if k is .Dot {
+            let dot_span: Span = cur_span(p)
+            if ops.len() >= p.max_depth {
+                fail ParseError.new(.DepthLimitExceeded, dot_span, "maximum traversal chain depth exceeded")
+            }
+            advance(mut p)
+            skip_newlines(mut p)
+            let nk: TokenKind = cur_kind(p)
+            if nk is .Star {
+                end_span = cur_span(p)
+                advance(mut p)
+                ops.push(TraversalOp.AttrSplat)
+            } else if nk is .Ident {
+                let name: str = cur_tok(p).text.clone()
+                end_span = cur_span(p)
+                advance(mut p)
+                ops.push(TraversalOp.GetAttr(move name))
+            } else if nk is .NumberLit {
+                let text: str = cur_tok(p).text.clone()
+                let num_span: Span = cur_span(p)
+                end_span = num_span
+                advance(mut p)
+                push_legacy_indices(mut ops, text, num_span)?
+            } else {
+                let tok: view Token = cur_tok(p)
+                let ek: ParseErrorKind = if tok.kind is .Eof { .UnexpectedEof } else { .UnexpectedToken }
+                fail ParseError.new(
+                    ek,
+                    tok.span,
+                    "expected attribute name, integer index, or `*` after `.`, found ${tok.kind.describe()}",
+                )
+            }
+        } else if k is .OBrack {
+            let open_span: Span = cur_span(p)
+            if ops.len() >= p.max_depth {
+                fail ParseError.new(.DepthLimitExceeded, open_span, "maximum traversal chain depth exceeded")
+            }
+            enter_depth(mut p, open_span)?
+            advance(mut p)
+            skip_newlines(mut p)
+            if is_at_kind(p, .Star) {
+                advance(mut p)
+                skip_newlines(mut p)
+                end_span = expect_kind(mut p, .CBrack)?
+                leave_depth(mut p)
+                ops.push(TraversalOp.FullSplat)
+            } else {
+                let idx_expr: Expr = parse_expr_inner(mut p, true)?
+                skip_newlines(mut p)
+                end_span = expect_kind(mut p, .CBrack)?
+                leave_depth(mut p)
+                ops.push(TraversalOp.Index(Box.new(move idx_expr)))
+            }
+        } else {
+            p.pos = saved
+            break
+        }
+    }
+
+    if ops.is_empty() {
+        move base
+    } else {
+        let sp: Span = Span.merge(base.span(), end_span)
+        Expr.Traversal { expr: Box.new(move base), ops: move ops, span: sp }
+    }
+}
+
+/// Parses `.0` or chained `.0.1` (which the lexer emits as a single `NumberLit("0.1")`)
+/// into `TraversalOp.LegacyIndex` entries.
+priv fn push_legacy_indices(mut ops: Vec<TraversalOp>, text: str, span: Span) fails { ParseError } {
+    let dot_pos: Option<u64> = try {
+        .Some(text.find(".")?)
+    } catch {
+        NotFound {} => .None,
+    }
+    match dot_pos {
+        .None => {
+            let idx: u64 = try {
+                std.num.parse_u64(text)?
+            } catch {
+                std.Malformed { .. } => fail ParseError.new(.InvalidNumber, span, "expected unsigned integer legacy index"),
+                std.Overflow { .. } => fail ParseError.new(.InvalidNumber, span, "legacy index out of range"),
+            }
+            ops.push(TraversalOp.LegacyIndex(idx))
+        },
+        .Some(dp) => {
+            let a_str: str = text[0u64..dp].clone()
+            let b_str: str = text[dp + 1u64..text.len()].clone()
+            let a_idx: u64 = try {
+                std.num.parse_u64(a_str)?
+            } catch {
+                std.Malformed { .. } => fail ParseError.new(.InvalidNumber, span, "expected unsigned integer legacy index"),
+                std.Overflow { .. } => fail ParseError.new(.InvalidNumber, span, "legacy index out of range"),
+            }
+            let b_idx: u64 = try {
+                std.num.parse_u64(b_str)?
+            } catch {
+                std.Malformed { .. } => fail ParseError.new(.InvalidNumber, span, "expected unsigned integer legacy index"),
+                std.Overflow { .. } => fail ParseError.new(.InvalidNumber, span, "legacy index out of range"),
+            }
+            ops.push(TraversalOp.LegacyIndex(a_idx))
+            ops.push(TraversalOp.LegacyIndex(b_idx))
+        },
+    }
+}
+
+priv fn parse_primary(mut p: Parser, allow_newlines: bool) -> Expr fails { ParseError } {
+    let tok: view Token = cur_tok(p)
+    match tok.kind {
+        .NumberLit => {
+            let text: str = tok.text.clone()
+            let sp: Span = tok.span
+            advance(mut p)
+            parse_number_value(text, false, sp)?
+        },
+        .OQuote => parse_quoted_expr(mut p)?,
+        .OHeredoc => parse_heredoc_expr(mut p, false)?,
+        .OHeredocIndent => parse_heredoc_expr(mut p, true)?,
+        .OParen => {
+            let open_span: Span = tok.span
+            enter_depth(mut p, open_span)?
+            advance(mut p)
+            skip_newlines(mut p)
+            let inner: Expr = parse_expr_inner(mut p, true)?
+            skip_newlines(mut p)
+            let close_span: Span = expect_kind(mut p, .CParen)?
+            leave_depth(mut p)
+            Expr.Paren { expr: Box.new(move inner), span: Span.merge(open_span, close_span) }
+        },
+        .OBrack => parse_tuple_or_for(mut p)?,
+        .OBrace => parse_object_or_for(mut p)?,
+        .Ident => parse_ident_or_call(mut p, allow_newlines)?,
+        .Eof => fail ParseError.new(.UnexpectedEof, tok.span, "expected expression, found end of input"),
+        _ => fail ParseError.new(.UnexpectedToken, tok.span, "expected expression, found ${tok.kind.describe()}"),
+    }
+}
+
+priv fn parse_number_value(text: str, negative: bool, span: Span) -> Expr fails { ParseError } {
+    let has_float_marker: bool = text.contains(".") || text.contains("e") || text.contains("E")
+    if !has_float_marker {
+        if negative {
+            // Exact i64::MIN handling ("-9223372036854775808").
+            let signed_text: str = std.text.with_capacity(text.len() + 1u64)
+            signed_text.push("-")
+            signed_text.push(text)
+            let parsed_i: Option<i64> = try {
+                .Some(std.num.parse_i64(signed_text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed_i is .Some(iv) {
+                return Expr.Int { value: iv, span }
+            }
+            let f: f64 = try {
+                std.num.parse_f64(signed_text)?
+            } catch {
+                std.Malformed { .. } => fail ParseError.new(.InvalidNumber, span, "invalid number literal `-$text`"),
+            }
+            if !is_finite_f64(f) {
+                fail ParseError.new(.InvalidNumber, span, "number literal overflows f64")
+            }
+            return Expr.Float { value: f, span }
+        }
+        let parsed_i: Option<i64> = try {
+            .Some(std.num.parse_i64(text)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if parsed_i is .Some(iv) {
+            return Expr.Int { value: iv, span }
+        }
+        let f: f64 = try {
+            std.num.parse_f64(text)?
+        } catch {
+            std.Malformed { .. } => fail ParseError.new(.InvalidNumber, span, "invalid number literal `$text`"),
+        }
+        if !is_finite_f64(f) {
+            fail ParseError.new(.InvalidNumber, span, "number literal overflows f64")
+        }
+        return Expr.Float { value: f, span }
+    }
+
+    let raw: str = if negative {
+        let s: str = std.text.with_capacity(text.len() + 1u64)
+        s.push("-")
+        s.push(text)
+        move s
+    } else {
+        text.clone()
+    }
+    let f: f64 = try {
+        std.num.parse_f64(raw)?
+    } catch {
+        std.Malformed { .. } => fail ParseError.new(.InvalidNumber, span, "invalid floating-point literal `$raw`"),
+    }
+    if !is_finite_f64(f) {
+        fail ParseError.new(.InvalidNumber, span, "floating-point literal overflows f64")
+    }
+    Expr.Float { value: f, span }
+}
+
+@inline
+priv fn is_finite_f64(x: f64) -> bool {
+    let mag: u64 = x.to_bits() & (std.f64.SIGN - 1u64)
+    mag < std.f64.INF
+}
+
+priv fn parse_ident_or_call(mut p: Parser, allow_newlines: bool) -> Expr fails { ParseError } {
+    let name: str = cur_tok(p).text.clone()
+    let start_span: Span = cur_span(p)
+    advance(mut p)
+
+    // Check if followed by `::` (namespaced function call) or `(` (function call).
+    let saved: u64 = p.pos
+    skip_ws_if(mut p, allow_newlines)
+    if is_at_kind(p, .DoubleColon) || is_at_kind(p, .OParen) {
+        let namespaces: Vec<str> = Vec.new()
+        let fn_name: str = move name
+        while is_at_kind(p, .DoubleColon) {
+            advance(mut p)
+            skip_ws_if(mut p, allow_newlines)
+            let (next_part, _): (str, Span) = expect_ident(mut p)?
+            namespaces.push(move fn_name)
+            fn_name = move next_part
+            skip_ws_if(mut p, allow_newlines)
+        }
+        let open_span: Span = expect_kind(mut p, .OParen)?
+        enter_depth(mut p, open_span)?
+        let (args, expand_final, close_span): (Vec<Expr>, bool, Span) = parse_func_args(mut p)?
+        leave_depth(mut p)
+        return Expr.FuncCall {
+            name: FuncName { namespaces: move namespaces, name: move fn_name },
+            args: move args,
+            expand_final,
+            span: Span.merge(start_span, close_span),
+        }
+    }
+    p.pos = saved
+
+    if name == "null" {
+        Expr.Null { span: start_span }
+    } else if name == "true" {
+        Expr.Bool { value: true, span: start_span }
+    } else if name == "false" {
+        Expr.Bool { value: false, span: start_span }
+    } else {
+        Expr.Variable { name: move name, span: start_span }
+    }
+}
+
+priv fn parse_func_args(mut p: Parser) -> (Vec<Expr>, bool, Span) fails { ParseError } {
+    let args: Vec<Expr> = Vec.new()
+    let expand_final: bool = false
+    skip_newlines(mut p)
+
+    if is_at_kind(p, .CParen) {
+        let close_span: Span = cur_span(p)
+        advance(mut p)
+        return (move args, false, close_span)
+    }
+
+    while true {
+        skip_newlines(mut p)
+        if is_at_kind(p, .CParen) {
+            break
+        }
+        let arg: Expr = parse_expr_inner(mut p, true)?
+        args.push(move arg)
+        skip_newlines(mut p)
+        if is_at_kind(p, .Ellipsis) {
+            expand_final = true
+            advance(mut p)
+            skip_newlines(mut p)
+            break
+        }
+        if is_at_kind(p, .Comma) {
+            advance(mut p)
+            skip_newlines(mut p)
+            continue
+        }
+        break
+    }
+
+    let close_span: Span = expect_kind(mut p, .CParen)?
+    (move args, expand_final, close_span)
+}
+
+/// Returns `true` if the current token (after optional newlines) begins a `for` comprehension.
+priv fn is_for_start(p: Parser) -> bool {
+    let idx: u64 = p.pos
+    while idx < p.tokens.len() && p.tokens[idx].kind is .Newline {
+        idx += 1u64
+    }
+    if idx >= p.tokens.len() {
+        return false
+    }
+    if !(p.tokens[idx].kind is .Ident && p.tokens[idx].text == "for") {
+        return false
+    }
+    // Check that the token after `for` is an identifier (not `=`, `:`, `(`, etc.).
+    let next_idx: u64 = idx + 1u64
+    while next_idx < p.tokens.len() && p.tokens[next_idx].kind is .Newline {
+        next_idx += 1u64
+    }
+    next_idx < p.tokens.len() && p.tokens[next_idx].kind is .Ident
+}
+
+priv fn parse_tuple_or_for(mut p: Parser) -> Expr fails { ParseError } {
+    let open_span: Span = expect_kind(mut p, .OBrack)?
+    enter_depth(mut p, open_span)?
+    skip_newlines(mut p)
+
+    if is_for_start(p) {
+        let (key_var, value_var, collection): (Option<str>, str, Expr) = parse_for_intro(mut p)?
+        skip_newlines(mut p)
+        let value_expr: Expr = parse_expr_inner(mut p, true)?
+        skip_newlines(mut p)
+        let cond: Option<Box<Expr>> = parse_optional_for_cond(mut p)?
+        skip_newlines(mut p)
+        let close_span: Span = expect_kind(mut p, .CBrack)?
+        leave_depth(mut p)
+        return Expr.For(Box.new(ForExpr {
+            key_var: move key_var,
+            value_var: move value_var,
+            collection: Box.new(move collection),
+            key_expr: .None,
+            value_expr: Box.new(move value_expr),
+            cond: move cond,
+            grouping: false,
+            is_object: false,
+            span: Span.merge(open_span, close_span),
+        }))
+    }
+
+    let items: Vec<Expr> = Vec.new()
+    while !is_at_kind(p, .CBrack) {
+        let item: Expr = parse_expr_inner(mut p, true)?
+        items.push(move item)
+        skip_newlines(mut p)
+        if is_at_kind(p, .Comma) {
+            advance(mut p)
+            skip_newlines(mut p)
+        } else {
+            break
+        }
+    }
+    let close_span: Span = expect_kind(mut p, .CBrack)?
+    leave_depth(mut p)
+    Expr.Tuple { items: move items, span: Span.merge(open_span, close_span) }
+}
+
+priv fn parse_object_or_for(mut p: Parser) -> Expr fails { ParseError } {
+    let open_span: Span = expect_kind(mut p, .OBrace)?
+    enter_depth(mut p, open_span)?
+    skip_newlines(mut p)
+
+    if is_for_start(p) {
+        let (key_var, value_var, collection): (Option<str>, str, Expr) = parse_for_intro(mut p)?
+        skip_newlines(mut p)
+        let key_expr: Expr = parse_expr_inner(mut p, true)?
+        skip_newlines(mut p)
+        let _ = expect_kind(mut p, .FatArrow)?
+        skip_newlines(mut p)
+        let value_expr: Expr = parse_expr_inner(mut p, true)?
+        skip_newlines(mut p)
+        let grouping: bool = false
+        if is_at_kind(p, .Ellipsis) {
+            grouping = true
+            advance(mut p)
+            skip_newlines(mut p)
+        }
+        let cond: Option<Box<Expr>> = parse_optional_for_cond(mut p)?
+        skip_newlines(mut p)
+        let close_span: Span = expect_kind(mut p, .CBrace)?
+        leave_depth(mut p)
+        return Expr.For(Box.new(ForExpr {
+            key_var: move key_var,
+            value_var: move value_var,
+            collection: Box.new(move collection),
+            key_expr: .Some(Box.new(move key_expr)),
+            value_expr: Box.new(move value_expr),
+            cond: move cond,
+            grouping,
+            is_object: true,
+            span: Span.merge(open_span, close_span),
+        }))
+    }
+
+    let entries: Vec<ObjectEntry> = Vec.new()
+    while true {
+        skip_newlines(mut p)
+        if is_at_kind(p, .CBrace) {
+            break
+        }
+        let entry_start: Span = cur_span(p)
+        let key_expr: Expr = parse_expr_inner(mut p, false)?
+        let key: ObjectKey = match key_expr {
+            .Variable { name, .. } => ObjectKey.Ident(move name),
+            other => ObjectKey.Expr(Box.new(move other)),
+        }
+
+        let colon: bool = if is_at_kind(p, .Equal) {
+            advance(mut p)
+            false
+        } else if is_at_kind(p, .Colon) {
+            advance(mut p)
+            true
+        } else {
+            let tok: view Token = cur_tok(p)
+            let ek: ParseErrorKind = if tok.kind is .Eof { .UnexpectedEof } else { .UnexpectedToken }
+            fail ParseError.new(
+                ek,
+                tok.span,
+                "expected `=` or `:` after object key, found ${tok.kind.describe()}",
+            )
+        }
+
+        let val_expr: Expr = parse_expr_inner(mut p, false)?
+        let entry_span: Span = Span.merge(entry_start, val_expr.span())
+        entries.push(ObjectEntry { key: move key, value: move val_expr, colon, span: entry_span })
+
+        if is_at_kind(p, .Comma) {
+            advance(mut p)
+        } else if is_at_kind(p, .Newline) {
+            advance(mut p)
+        } else if is_at_kind(p, .CBrace) {
+            break
+        } else {
+            let tok: view Token = cur_tok(p)
+            let ek: ParseErrorKind = if tok.kind is .Eof { .UnexpectedEof } else { .UnexpectedToken }
+            fail ParseError.new(
+                ek,
+                tok.span,
+                "expected `,`, newline, or `}` after object item, found ${tok.kind.describe()}",
+            )
+        }
+    }
+
+    let close_span: Span = expect_kind(mut p, .CBrace)?
+    leave_depth(mut p)
+    Expr.Object { entries: move entries, span: Span.merge(open_span, close_span) }
+}
+
+priv fn parse_for_intro(mut p: Parser) -> (Option<str>, str, Expr) fails { ParseError } {
+    skip_newlines(mut p)
+    let (kw, kw_span): (str, Span) = expect_ident(mut p)?
+    if kw != "for" {
+        fail ParseError.new(.UnexpectedToken, kw_span, "expected `for`")
+    }
+    skip_newlines(mut p)
+    let (first_var, _): (str, Span) = expect_ident(mut p)?
+    skip_newlines(mut p)
+
+    let (key_var, value_var): (Option<str>, str) = if is_at_kind(p, .Comma) {
+        advance(mut p)
+        skip_newlines(mut p)
+        let (second_var, _): (str, Span) = expect_ident(mut p)?
+        (.Some(move first_var), move second_var)
+    } else {
+        (.None, move first_var)
+    }
+
+    skip_newlines(mut p)
+    let (in_kw, in_span): (str, Span) = expect_ident(mut p)?
+    if in_kw != "in" {
+        fail ParseError.new(.UnexpectedToken, in_span, "expected `in` in `for` expression, found `$in_kw`")
+    }
+    skip_newlines(mut p)
+    let collection: Expr = parse_expr_inner(mut p, true)?
+    skip_newlines(mut p)
+    let _ = expect_kind(mut p, .Colon)?
+    (move key_var, move value_var, move collection)
+}
+
+priv fn parse_optional_for_cond(mut p: Parser) -> Option<Box<Expr>> fails { ParseError } {
+    if is_at_kind(p, .Ident) && cur_tok(p).text == "if" {
+        advance(mut p)
+        skip_newlines(mut p)
+        let cond: Expr = parse_expr_inner(mut p, true)?
+        return .Some(Box.new(move cond))
+    }
+    .None
+}
+
+// --- Template & Heredoc Parsing ---
+
+@derive(Copy, Eq)
+priv enum TemplateEnd {
+    Quote,
+    Heredoc,
+    Eof,
+    IfBranch,
+    ElseBranch,
+    ForBody,
+}
+
+priv fn parse_quoted_expr(mut p: Parser) -> Expr fails { ParseError } {
+    let open_span: Span = expect_kind(mut p, .OQuote)?
+    let tmpl: Template = parse_template_until(mut p, .Quote)?
+    let close_span: Span = expect_kind(mut p, .CQuote)?
+    let sp: Span = Span.merge(open_span, close_span)
+
+    if tmpl.elements.is_empty() {
+        return Expr.Str { value: "", span: sp }
+    }
+    if tmpl.elements.len() == 1u64 {
+        match tmpl.elements[0u64] {
+            .Literal(s) => return Expr.Str { value: s.clone(), span: sp },
+            _ => {},
+        }
+    }
+    Expr.StringTemplate {
+        template: Template { elements: tmpl.elements, span: sp },
+        span: sp,
+    }
+}
+
+priv fn parse_heredoc_expr(mut p: Parser, indented: bool) -> Expr fails { ParseError } {
+    let open_tok: view Token = cur_tok(p)
+    let open_span: Span = open_tok.span
+    let delim: str = open_tok.text.clone()
+    advance(mut p)
+
+    let tmpl: Template = parse_template_until(mut p, .Heredoc)?
+    let close_span: Span = expect_kind(mut p, .CHeredoc)?
+    let sp: Span = Span.merge(open_span, close_span)
+
+    let stripped_indent: u64 = 0u64
+    let indent_tab: bool = false
+    if indented {
+        let (ind, only_tabs): (u64, bool) = dedent_template(mut tmpl)
+        stripped_indent = ind
+        indent_tab = only_tabs
+    }
+
+    Expr.Heredoc(Box.new(Heredoc {
+        delimiter: move delim,
+        indented,
+        stripped_indent,
+        indent_tab,
+        template: Template { elements: tmpl.elements, span: sp },
+        span: sp,
+    }))
+}
+
+/// Peek the keyword inside a `TemplateControl` / `TemplateControlStrip` directive without consuming.
+priv fn peek_control_keyword(p: Parser) -> str {
+    let idx: u64 = p.pos + 1u64
+    while idx < p.tokens.len() && p.tokens[idx].kind is .Newline {
+        idx += 1u64
+    }
+    if idx < p.tokens.len() && p.tokens[idx].kind is .Ident {
+        p.tokens[idx].text.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn expect_template_seq_end(mut p: Parser) -> (bool, Span) fails { ParseError } {
+    skip_newlines(mut p)
+    let tok: view Token = cur_tok(p)
+    if tok.kind is .TemplateSeqEnd {
+        let sp: Span = tok.span
+        advance(mut p)
+        return (false, sp)
+    }
+    if tok.kind is .TemplateSeqEndStrip {
+        let sp: Span = tok.span
+        advance(mut p)
+        return (true, sp)
+    }
+    let ek: ParseErrorKind = if tok.kind is .Eof { .UnexpectedEof } else { .UnexpectedToken }
+    fail ParseError.new(
+        ek,
+        tok.span,
+        "expected `}` or `~}` closing template sequence, found ${tok.kind.describe()}",
+    )
+}
+
+priv fn parse_template_until(mut p: Parser, end_mode: TemplateEnd) -> Template fails { ParseError } {
+    let start_span: Span = cur_span(p)
+    let elements: Vec<TemplateElement> = Vec.new()
+    let end_span: Span = start_span
+
+    while true {
+        let k: TokenKind = cur_kind(p)
+        if k is .CQuote {
+            if end_mode is .Quote {
+                break
+            }
+            fail ParseError.new(
+                .InvalidTemplateDirective,
+                cur_span(p),
+                "unclosed template directive before end of quoted string",
+            )
+        }
+        if k is .CHeredoc {
+            if end_mode is .Heredoc {
+                break
+            }
+            fail ParseError.new(
+                .InvalidTemplateDirective,
+                cur_span(p),
+                "unclosed template directive before end of heredoc",
+            )
+        }
+        if k is .Eof {
+            if end_mode is .Eof {
+                break
+            }
+            fail ParseError.new(
+                .UnexpectedEof,
+                cur_span(p),
+                "unexpected end of input inside template",
+            )
+        }
+
+        if k is .QuotedLit | .TemplateLit {
+            let text: str = cur_tok(p).text.clone()
+            end_span = cur_span(p)
+            advance(mut p)
+            if !text.is_empty() {
+                // Coalesce adjacent literals if any.
+                if !elements.is_empty() {
+                    let last_idx: u64 = elements.len() - 1u64
+                    match elements[last_idx] {
+                        .Literal(prev) => {
+                            let merged: str = std.text.with_capacity(prev.len() + text.len())
+                            merged.push(prev)
+                            merged.push(text)
+                            elements[last_idx] = TemplateElement.Literal(move merged)
+                            continue
+                        },
+                        _ => {},
+                    }
+                }
+                elements.push(TemplateElement.Literal(move text))
+            }
+            continue
+        }
+
+        if k is .TemplateInterp | .TemplateInterpStrip {
+            let strip_start: bool = k is .TemplateInterpStrip
+            let interp_start: Span = cur_span(p)
+            enter_depth(mut p, interp_start)?
+            advance(mut p)
+            skip_newlines(mut p)
+            let expr: Expr = parse_expr_inner(mut p, true)?
+            let (strip_end, seq_end_span): (bool, Span) = expect_template_seq_end(mut p)?
+            leave_depth(mut p)
+            let sp: Span = Span.merge(interp_start, seq_end_span)
+            end_span = sp
+            elements.push(TemplateElement.Interpolation {
+                expr: Box.new(move expr),
+                strip: strip_from_flags(strip_start, strip_end),
+                span: sp,
+            })
+            continue
+        }
+
+        if k is .TemplateControl | .TemplateControlStrip {
+            let kw: str = peek_control_keyword(p)
+            if kw == "else" {
+                if end_mode is .IfBranch {
+                    break
+                }
+                fail ParseError.new(.InvalidTemplateDirective, cur_span(p), "unexpected `else` directive")
+            }
+            if kw == "endif" {
+                if end_mode is .IfBranch | .ElseBranch {
+                    break
+                }
+                fail ParseError.new(.InvalidTemplateDirective, cur_span(p), "unexpected `endif` directive")
+            }
+            if kw == "endfor" {
+                if end_mode is .ForBody {
+                    break
+                }
+                fail ParseError.new(.InvalidTemplateDirective, cur_span(p), "unexpected `endfor` directive")
+            }
+            if kw == "if" {
+                let dir: TemplateElement = parse_if_directive(mut p)?
+                end_span = cur_span(p)
+                elements.push(move dir)
+                continue
+            }
+            if kw == "for" {
+                let dir: TemplateElement = parse_for_directive(mut p)?
+                end_span = cur_span(p)
+                elements.push(move dir)
+                continue
+            }
+            fail ParseError.new(
+                .InvalidTemplateDirective,
+                cur_span(p),
+                "unknown template directive `$kw`",
+            )
+        }
+
+        fail ParseError.new(
+            .UnexpectedToken,
+            cur_span(p),
+            "unexpected ${k.describe()} inside template",
+        )
+    }
+
+    Template { elements: move elements, span: Span.merge(start_span, end_span) }
+}
+
+priv fn parse_if_directive(mut p: Parser) -> TemplateElement fails { ParseError } {
+    let start_span: Span = cur_span(p)
+    let if_strip_start: bool = cur_kind(p) is .TemplateControlStrip
+    enter_depth(mut p, start_span)?
+    advance(mut p)
+    skip_newlines(mut p)
+    let (kw, kw_span): (str, Span) = expect_ident(mut p)?
+    if kw != "if" {
+        fail ParseError.new(.InvalidTemplateDirective, kw_span, "expected `if` directive")
+    }
+    skip_newlines(mut p)
+    let cond: Expr = parse_expr_inner(mut p, true)?
+    let (if_strip_end, _): (bool, Span) = expect_template_seq_end(mut p)?
+    let if_strip: Strip = strip_from_flags(if_strip_start, if_strip_end)
+
+    let true_body: Template = parse_template_until(mut p, .IfBranch)?
+
+    let else_strip: Strip = Strip.None
+    let false_body: Option<Template> = .None
+
+    if cur_kind(p) is .TemplateControl | .TemplateControlStrip && peek_control_keyword(p) == "else" {
+        let else_strip_start: bool = cur_kind(p) is .TemplateControlStrip
+        advance(mut p)
+        skip_newlines(mut p)
+        let _ = expect_ident(mut p)?
+        let (else_strip_end, _): (bool, Span) = expect_template_seq_end(mut p)?
+        else_strip = strip_from_flags(else_strip_start, else_strip_end)
+        let fb: Template = parse_template_until(mut p, .ElseBranch)?
+        false_body = .Some(move fb)
+    }
+
+    if !(cur_kind(p) is .TemplateControl | .TemplateControlStrip && peek_control_keyword(p) == "endif") {
+        fail ParseError.new(.InvalidTemplateDirective, cur_span(p), "expected `endif` directive")
+    }
+    let endif_strip_start: bool = cur_kind(p) is .TemplateControlStrip
+    advance(mut p)
+    skip_newlines(mut p)
+    let _ = expect_ident(mut p)?
+    let (endif_strip_end, end_span): (bool, Span) = expect_template_seq_end(mut p)?
+    let endif_strip: Strip = strip_from_flags(endif_strip_start, endif_strip_end)
+    leave_depth(mut p)
+
+    TemplateElement.If {
+        cond: Box.new(move cond),
+        true_body: move true_body,
+        false_body: move false_body,
+        if_strip,
+        else_strip,
+        endif_strip,
+        span: Span.merge(start_span, end_span),
+    }
+}
+
+priv fn parse_for_directive(mut p: Parser) -> TemplateElement fails { ParseError } {
+    let start_span: Span = cur_span(p)
+    let for_strip_start: bool = cur_kind(p) is .TemplateControlStrip
+    enter_depth(mut p, start_span)?
+    advance(mut p)
+    skip_newlines(mut p)
+    let (kw, kw_span): (str, Span) = expect_ident(mut p)?
+    if kw != "for" {
+        fail ParseError.new(.InvalidTemplateDirective, kw_span, "expected `for` directive")
+    }
+    skip_newlines(mut p)
+    let (first_var, _): (str, Span) = expect_ident(mut p)?
+    skip_newlines(mut p)
+
+    let (key_var, value_var): (Option<str>, str) = if is_at_kind(p, .Comma) {
+        advance(mut p)
+        skip_newlines(mut p)
+        let (second_var, _): (str, Span) = expect_ident(mut p)?
+        (.Some(move first_var), move second_var)
+    } else {
+        (.None, move first_var)
+    }
+
+    skip_newlines(mut p)
+    let (in_kw, in_span): (str, Span) = expect_ident(mut p)?
+    if in_kw != "in" {
+        fail ParseError.new(.InvalidTemplateDirective, in_span, "expected `in` in template `for` directive")
+    }
+    skip_newlines(mut p)
+    let collection: Expr = parse_expr_inner(mut p, true)?
+    let (for_strip_end, _): (bool, Span) = expect_template_seq_end(mut p)?
+    let for_strip: Strip = strip_from_flags(for_strip_start, for_strip_end)
+
+    let body: Template = parse_template_until(mut p, .ForBody)?
+
+    if !(cur_kind(p) is .TemplateControl | .TemplateControlStrip && peek_control_keyword(p) == "endfor") {
+        fail ParseError.new(.InvalidTemplateDirective, cur_span(p), "expected `endfor` directive")
+    }
+    let endfor_strip_start: bool = cur_kind(p) is .TemplateControlStrip
+    advance(mut p)
+    skip_newlines(mut p)
+    let _ = expect_ident(mut p)?
+    let (endfor_strip_end, end_span): (bool, Span) = expect_template_seq_end(mut p)?
+    let endfor_strip: Strip = strip_from_flags(endfor_strip_start, endfor_strip_end)
+    leave_depth(mut p)
+
+    TemplateElement.For {
+        key_var: move key_var,
+        value_var: move value_var,
+        collection: Box.new(move collection),
+        body: move body,
+        for_strip,
+        endfor_strip,
+        span: Span.merge(start_span, end_span),
+    }
+}
+
+// --- Indented Heredoc (`<<-`) Dedent Engine (exact HCL2 / hclsyntax rules) ---
+
+priv enum FlatPart {
+    Literal(str),
+    Marker(Strip),
+}
+
+priv fn collect_flat_parts(tmpl: Template, mut parts: Vec<FlatPart>) {
+    for i in 0u64..tmpl.elements.len() {
+        match tmpl.elements[i] {
+            .Literal(s) => parts.push(FlatPart.Literal(s.clone())),
+            .Interpolation { strip, .. } => parts.push(FlatPart.Marker(strip)),
+            .If { true_body, false_body, if_strip, else_strip, endif_strip, .. } => {
+                parts.push(FlatPart.Marker(if_strip))
+                collect_flat_parts(true_body, mut parts)
+                if false_body is .Some(fb) {
+                    parts.push(FlatPart.Marker(else_strip))
+                    collect_flat_parts(fb, mut parts)
+                }
+                parts.push(FlatPart.Marker(endif_strip))
+            },
+            .For { body, for_strip, endfor_strip, .. } => {
+                parts.push(FlatPart.Marker(for_strip))
+                collect_flat_parts(body, mut parts)
+                parts.push(FlatPart.Marker(endfor_strip))
+            },
+        }
+    }
+}
+
+/// Split `s` into lines preserving each trailing `'\n'` (equivalent to Rust's `split_inclusive('\n')`).
+priv fn split_inclusive_lf(s: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '\n' {
+            lines.push(s[start..i + 1u64].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        lines.push(s[start..n].clone())
+    }
+    move lines
+}
+
+/// True iff `line` ends with `'\n'` and every Unicode scalar in `line` is whitespace.
+priv fn is_blank_line(line: str) -> bool {
+    if !line.ends_with("\n") {
+        return false
+    }
+    let n: u64 = line.len()
+    let at: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(line, at)
+        if !std.text.is_whitespace(d.c) {
+            return false
+        }
+        at += d.len
+    }
+    true
+}
+
+/// Count leading Unicode whitespace characters (scalars) in `line`.
+priv fn count_leading_ws_chars(line: str) -> u64 {
+    let n: u64 = line.len()
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(line, at)
+        if !std.text.is_whitespace(d.c) {
+            break
+        }
+        count += 1u64
+        at += d.len
+    }
+    count
+}
+
+/// Strip leading Unicode whitespace characters from `s`.
+priv fn trim_unicode_start(s: str) -> str {
+    let n: u64 = s.len()
+    let at: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) {
+            break
+        }
+        at += d.len
+    }
+    s[at..n].clone()
+}
+
+/// Strip trailing Unicode whitespace characters from `s`.
+priv fn trim_unicode_end(s: str) -> str {
+    let n: u64 = s.len()
+    let last_non_ws_end: u64 = 0u64
+    let at: u64 = 0u64
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) {
+            last_non_ws_end = at + d.len
+        }
+        at += d.len
+    }
+    s[0u64..last_non_ws_end].clone()
+}
+
+/// Compute common leading whitespace count across all non-blank line-starting literals
+/// in an indented heredoc, accounting for template strip markers (`~`) just like `hclsyntax`.
+priv fn compute_template_indent(parts: Vec<FlatPart>) -> u64 {
+    let has_indent: bool = false
+    let min_indent: u64 = 0u64
+    let line_start: bool = true
+    let count: u64 = parts.len()
+
+    for idx in 0u64..count {
+        match parts[idx] {
+            .Literal(lit) => {
+                let strip_start: bool = if idx > 0u64 {
+                    match parts[idx - 1u64] {
+                        .Marker(st) => st.strip_end(),
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+                let strip_end: bool = if idx + 1u64 < count {
+                    match parts[idx + 1u64] {
+                        .Marker(st) => st.strip_start(),
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+
+                let lines: Vec<str> = split_inclusive_lf(lit)
+                if strip_start && !lines.is_empty() {
+                    lines[0u64] = trim_unicode_start(lines[0u64])
+                }
+                if strip_end && !lines.is_empty() {
+                    let last_i: u64 = lines.len() - 1u64
+                    lines[last_i] = trim_unicode_end(lines[last_i])
+                }
+
+                for li in 0u64..lines.len() {
+                    let line: view str = lines[li]
+                    if line_start && !is_blank_line(line) {
+                        let ws: u64 = count_leading_ws_chars(line)
+                        if !has_indent || ws < min_indent {
+                            min_indent = ws
+                            has_indent = true
+                        }
+                    }
+                    line_start = line.ends_with("\n")
+                }
+            },
+            .Marker(_) => {
+                if line_start {
+                    min_indent = 0u64
+                    has_indent = true
+                }
+                line_start = false
+            },
+        }
+    }
+
+    if has_indent { min_indent } else { 0u64 }
+}
+
+@derive(Copy)
+priv struct LineStartTracker {
+    priv line_start: bool,
+    priv after_literal: bool,
+    priv strip_next: bool,
+}
+
+priv fn line_tracker_new() -> LineStartTracker {
+    LineStartTracker { line_start: true, after_literal: false, strip_next: false }
+}
+
+priv fn line_tracker_literal(mut t: LineStartTracker, line: str) -> bool {
+    let indented: bool = t.line_start && !is_blank_line(line)
+    let eff: str = if t.strip_next {
+        t.strip_next = false
+        trim_unicode_start(line)
+    } else {
+        line.clone()
+    }
+    t.line_start = eff.ends_with("\n")
+    t.after_literal = true
+    indented
+}
+
+priv fn line_tracker_marker(mut t: LineStartTracker, strip: Strip) {
+    t.line_start = false
+    t.after_literal = false
+    t.strip_next = strip.strip_end()
+}
+
+/// Skip `n` Unicode scalars from `s`, returning `(remainder, all_skipped_were_tabs)`.
+priv fn skip_chars_check_tabs(s: str, count: u64) -> (str, bool) {
+    let n: u64 = s.len()
+    let at: u64 = 0u64
+    let skipped: u64 = 0u64
+    let all_tabs: bool = true
+    while at < n && skipped < count {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        if cp != 9u32 {
+            all_tabs = false
+        }
+        at += d.len
+        skipped += 1u64
+    }
+    (s[at..n].clone(), all_tabs)
+}
+
+priv fn apply_dedent_template(mut tmpl: Template, indent: u64, mut tracker: LineStartTracker, mut only_tabs: bool) {
+    for i in 0u64..tmpl.elements.len() {
+        let elem: TemplateElement = tmpl.elements[i].clone()
+        match elem {
+            .Literal(lit) => {
+                let lines: Vec<str> = split_inclusive_lf(lit)
+                let out: str = std.text.with_capacity(lit.len())
+                for li in 0u64..lines.len() {
+                    let line: view str = lines[li]
+                    if line_tracker_literal(mut tracker, line) {
+                        let (rest, tabs): (str, bool) = skip_chars_check_tabs(line, indent)
+                        if !tabs {
+                            only_tabs = false
+                        }
+                        out.push(rest)
+                    } else {
+                        out.push(line)
+                    }
+                }
+                tmpl.elements[i] = TemplateElement.Literal(move out)
+            },
+            .Interpolation { strip, .. } => {
+                line_tracker_marker(mut tracker, strip)
+            },
+            .If { cond, true_body, false_body, if_strip, else_strip, endif_strip, span } => {
+                line_tracker_marker(mut tracker, if_strip)
+                let tb: Template = move true_body
+                apply_dedent_template(mut tb, indent, mut tracker, mut only_tabs)
+                let fb_out: Option<Template> = match false_body {
+                    .Some(fb) => {
+                        line_tracker_marker(mut tracker, else_strip)
+                        let fb_mut: Template = move fb
+                        apply_dedent_template(mut fb_mut, indent, mut tracker, mut only_tabs)
+                        .Some(move fb_mut)
+                    },
+                    .None => .None,
+                }
+                line_tracker_marker(mut tracker, endif_strip)
+                tmpl.elements[i] = TemplateElement.If {
+                    cond: move cond,
+                    true_body: move tb,
+                    false_body: move fb_out,
+                    if_strip,
+                    else_strip,
+                    endif_strip,
+                    span,
+                }
+            },
+            .For { key_var, value_var, collection, body, for_strip, endfor_strip, span } => {
+                line_tracker_marker(mut tracker, for_strip)
+                let b_mut: Template = move body
+                apply_dedent_template(mut b_mut, indent, mut tracker, mut only_tabs)
+                line_tracker_marker(mut tracker, endfor_strip)
+                tmpl.elements[i] = TemplateElement.For {
+                    key_var: move key_var,
+                    value_var: move value_var,
+                    collection: move collection,
+                    body: move b_mut,
+                    for_strip,
+                    endfor_strip,
+                    span,
+                }
+            },
+        }
+    }
+}
+
+/// Dedent an indented heredoc template (`<<-`) in place, returning `(stripped_indent, only_tabs)`.
+priv fn dedent_template(mut tmpl: Template) -> (u64, bool) {
+    let parts: Vec<FlatPart> = Vec.new()
+    collect_flat_parts(tmpl, mut parts)
+    let indent: u64 = compute_template_indent(parts)
+    if indent == 0u64 {
+        return (0u64, false)
+    }
+    let tracker: LineStartTracker = line_tracker_new()
+    let only_tabs: bool = true
+    apply_dedent_template(mut tmpl, indent, mut tracker, mut only_tabs)
+    (indent, only_tabs)
+}

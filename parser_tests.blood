@@ -1,0 +1,381 @@
+/// Comprehensive HCL2 parser tests ported from upstream `hcl-rs` / `hcl-edit` / `specsuite`,
+/// including real Terraform `.tf` configs, precedence, traversals, splats, `for` expressions,
+/// indented heredocs, error cases, and anti-DoS depth limits.
+namespace hcl
+
+test "parse empty body and basic attributes" {
+    let empty: Body = parse_body("")?
+    assert empty.items.is_empty()
+
+    let body: Body = parse_body("a = 1\nb = \"hello\"\nc = true\nd = null\n")?
+    assert body.items.len() == 4u64
+}
+
+test "parse rejects duplicate attribute in same body" {
+    let failed: bool = try {
+        let _ = parse_body("a = 1\na = 2\n")?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .DuplicateAttribute,
+    }
+    assert failed
+
+    // Same attribute in different nested blocks is valid.
+    let ok_body: Body = parse_body("b1 {\n  a = 1\n}\nb2 {\n  a = 2\n}\n")?
+    assert ok_body.items.len() == 2u64
+}
+
+test "parse blocks labeled nested empty and oneline" {
+    let src: str = "resource \"aws_instance\" web {\n  ami = \"ami-123\"\n  tags {\n    env = \"prod\"\n  }\n}\n\nempty {}\n\noneline { a = 1 }\n"
+    let body: Body = parse_body(src)?
+    assert body.items.len() == 3u64
+
+    match body.items[0u64] {
+        .Block(b) => {
+            assert b.block_type == "resource"
+            assert b.labels.len() == 2u64
+            assert b.labels[0u64] == BlockLabel.Str("aws_instance")
+            assert b.labels[1u64] == BlockLabel.Ident("web")
+            assert b.body.items.len() == 2u64
+            assert !b.oneline
+        },
+        _ => assert false,
+    }
+
+    match body.items[1u64] {
+        .Block(b) => {
+            assert b.block_type == "empty"
+            assert b.body.items.is_empty()
+        },
+        _ => assert false,
+    }
+
+    match body.items[2u64] {
+        .Block(b) => {
+            assert b.block_type == "oneline"
+            assert b.oneline
+            assert b.body.items.len() == 1u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parse binary operator precedence and left associativity" {
+    // 1 + 1 * 2 / 3 => 1 + ((1 * 2) / 3)
+    let e1: Expr = parse_expr("1 + 1 * 2 / 3")?
+    match e1 {
+        .Binary { lhs, op: .Plus, rhs, .. } => {
+            assert lhs.view() is .Int { value: 1, .. }
+            match rhs.view() {
+                .Binary { lhs: mul_e, op: .Div, rhs: three, .. } => {
+                    assert three.view() is .Int { value: 3, .. }
+                    assert mul_e.view() is .Binary { op: .Mul, .. }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // 1 == 1 == true => (1 == 1) == true (left-associative)
+    let e2: Expr = parse_expr("1 == 1 == true")?
+    match e2 {
+        .Binary { lhs, op: .Eq, rhs, .. } => {
+            assert lhs.view() is .Binary { op: .Eq, .. }
+            assert rhs.view() is .Bool { value: true, .. }
+        },
+        _ => assert false,
+    }
+
+    // 1 < 2 == 3 > 4 => (1 < 2) == (3 > 4)
+    let e3: Expr = parse_expr("1 < 2 == 3 > 4")?
+    match e3 {
+        .Binary { lhs, op: .Eq, rhs, .. } => {
+            assert lhs.view() is .Binary { op: .Less, .. }
+            assert rhs.view() is .Binary { op: .Greater, .. }
+        },
+        _ => assert false,
+    }
+
+    // 1 || 2 && 3 => 1 || (2 && 3)
+    let e4: Expr = parse_expr("a || b && c")?
+    match e4 {
+        .Binary { lhs, op: .Or, rhs, .. } => {
+            assert lhs.view() is .Variable { .. }
+            assert rhs.view() is .Binary { op: .And, .. }
+        },
+        _ => assert false,
+    }
+}
+
+test "parse negative numbers and extreme integer bounds" {
+    let min_i64: Expr = parse_expr("-9223372036854775808")?
+    assert min_i64 is .Int { value: -9223372036854775808, .. }
+
+    let overflow_pos: Expr = parse_expr("18446744073709551616")?
+    assert overflow_pos is .Float { .. }
+
+    let overflow_neg: Expr = parse_expr("-18446744073709551616")?
+    match overflow_neg {
+        .Float { value, .. } => assert value < 0.0,
+        _ => assert false,
+    }
+}
+
+test "parse traversals splats and legacy indices" {
+    // Upstream issues #66, #81, #83
+    let e1: Expr = parse_expr("aws_instance.web[0].id")?
+    match e1 {
+        .Traversal { ops, .. } => {
+            assert ops.len() == 3u64
+            assert ops[0u64] == TraversalOp.GetAttr("web")
+            assert ops[1u64] is .Index(_)
+            assert ops[2u64] == TraversalOp.GetAttr("id")
+        },
+        _ => assert false,
+    }
+
+    let e2: Expr = parse_expr("module.instance.*.id")?
+    match e2 {
+        .Traversal { ops, .. } => {
+            assert ops.len() == 3u64
+            assert ops[0u64] == TraversalOp.GetAttr("instance")
+            assert ops[1u64] == TraversalOp.AttrSplat
+            assert ops[2u64] == TraversalOp.GetAttr("id")
+        },
+        _ => assert false,
+    }
+
+    let e3: Expr = parse_expr("module.instance[*].id")?
+    match e3 {
+        .Traversal { ops, .. } => {
+            assert ops.len() == 3u64
+            assert ops[1u64] == TraversalOp.FullSplat
+            assert ops[2u64] == TraversalOp.GetAttr("id")
+        },
+        _ => assert false,
+    }
+
+    let e4: Expr = parse_expr("module.instance.0.1.id")?
+    match e4 {
+        .Traversal { ops, .. } => {
+            assert ops.len() == 4u64
+            assert ops[0u64] == TraversalOp.GetAttr("instance")
+            assert ops[1u64] == TraversalOp.LegacyIndex(0u64)
+            assert ops[2u64] == TraversalOp.LegacyIndex(1u64)
+            assert ops[3u64] == TraversalOp.GetAttr("id")
+        },
+        _ => assert false,
+    }
+}
+
+test "parse function calls namespaces and expand ellipsis" {
+    let e1: Expr = parse_expr("provider::aws::arn_parse(a, b...)")?
+    match e1 {
+        .FuncCall { name, args, expand_final, .. } => {
+            assert name.namespaces.len() == 2u64
+            assert name.namespaces[0u64] == "provider"
+            assert name.namespaces[1u64] == "aws"
+            assert name.name == "arn_parse"
+            assert args.len() == 2u64
+            assert expand_final
+        },
+        _ => assert false,
+    }
+
+    // Trailing comma allowed
+    let e2: Expr = parse_expr("merge(a, b,)")?
+    match e2 {
+        .FuncCall { args, expand_final, .. } => {
+            assert args.len() == 2u64
+            assert !expand_final
+        },
+        _ => assert false,
+    }
+
+    // Disambiguate `format(...)` inside array/object from `for` expression
+    let e3: Expr = parse_expr("[format(\"%s\", var.x)]")?
+    assert e3 is .Tuple { .. }
+}
+
+test "parse objects with mixed key styles and terminators" {
+    let src: str = "{\n  a = 1,\n  \"b\": 2\n  (var.k) = 3\n  var.m.k = 4\n}"
+    let e: Expr = parse_expr(src)?
+    match e {
+        .Object { entries, .. } => {
+            assert entries.len() == 4u64
+            assert entries[0u64].key == ObjectKey.Ident("a")
+            assert !entries[0u64].colon
+            assert entries[1u64].key is .Expr(_)
+            assert entries[1u64].colon
+            assert entries[2u64].key is .Expr(_)
+            assert entries[3u64].key is .Expr(_)
+        },
+        _ => assert false,
+    }
+}
+
+test "parse for expressions tuple and object with grouping and filter" {
+    let e1: Expr = parse_expr("[for k, v in var.map : v if k != \"skip\"]")?
+    match e1 {
+        .For(fb) => {
+            let f: view ForExpr = fb.view()
+            assert !f.is_object
+            assert f.key_var == .Some("k")
+            assert f.value_var == "v"
+            assert !f.grouping
+            assert f.cond.is_some()
+        },
+        _ => assert false,
+    }
+
+    let e2: Expr = parse_expr("{for k, v in xs : v.group => k... if v.active}")?
+    match e2 {
+        .For(fb) => {
+            let f: view ForExpr = fb.view()
+            assert f.is_object
+            assert f.grouping
+            assert f.key_expr.is_some()
+            assert f.cond.is_some()
+        },
+        _ => assert false,
+    }
+}
+
+test "parse multiline expression rules issue 580" {
+    // Newlines allowed inside parens, brackets, and for expressions
+    let ok_src: str = "a = (-\n7)\nb = (!\ntrue)\nc = [-\n7]\nd = {for k, v in {x = 1} : k => -\nv}\n"
+    let b: Body = parse_body(ok_src)?
+    assert b.items.len() == 4u64
+
+    // Newline after binary operator outside parens/brackets must fail
+    let bad1: bool = try {
+        let _ = parse_body("a = abs(1) +\n7\n")?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert bad1
+
+    let bad2: bool = try {
+        let _ = parse_body("a = abs(1) + -\n7\n")?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert bad2
+}
+
+test "parse heredoc prefix delimiters and double EOF" {
+    // Prefix-sharing delimiter: EOF vs EOFTF
+    let src1: str = "a = <<EOF\nEOF\nb = <<EOFTF\ncontent\nEOFTF\n"
+    let b1: Body = parse_body(src1)?
+    assert b1.items.len() == 2u64
+
+    let src2: str = "a = <<-EOF\n  hello\n  EOF\nb = <<-EOFTF\n  world\n  EOFTF\n"
+    let b2: Body = parse_body(src2)?
+    assert b2.items.len() == 2u64
+
+    // heredoc-double-EOF.hcl from specsuite
+    let src3: str = "heredoc {\n  data = <<EOF\ndata = <<EOF # This is actually valid\nEOF\n}\n"
+    let b3: Body = parse_body(src3)?
+    assert b3.items.len() == 1u64
+}
+
+test "parse invalid expressions rejected cleanly" {
+    let invalids: Vec<str> = [
+        "{ , }",
+        "[ , ]",
+        "{ foo = 1 bar = 1 }",
+        "foo(...)",
+        "foo(,)",
+        "foo(a..., b)",
+        "1 +",
+        "(1 + 2",
+        "[1, 2",
+        "{ a = 1",
+    ]
+    for s in invalids {
+        let failed: bool = try {
+            let _ = parse_expr(s)?
+            false
+        } catch {
+            ParseError { .. } => true,
+        }
+        assert failed
+    }
+}
+
+test "parse anti-DoS MAX_DEPTH limits enforced and restored for siblings" {
+    // Exceeding MAX_DEPTH with nested brackets fails with DepthLimitExceeded
+    let deep_arr: str = "${std.text.repeat("[", 140u64)}1${std.text.repeat("]", 140u64)}"
+    let hit_arr: bool = try {
+        let _ = parse_expr(deep_arr)?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .DepthLimitExceeded,
+    }
+    assert hit_arr
+
+    // Exceeding MAX_DEPTH with nested parens fails
+    let deep_par: str = "${std.text.repeat("(", 140u64)}1${std.text.repeat(")", 140u64)}"
+    let hit_par: bool = try {
+        let _ = parse_expr(deep_par)?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .DepthLimitExceeded,
+    }
+    assert hit_par
+
+    // Exceeding MAX_DEPTH with chained binary operators fails
+    let deep_bin: str = "1${std.text.repeat(" + 1", 140u64)}"
+    let hit_bin: bool = try {
+        let _ = parse_expr(deep_bin)?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .DepthLimitExceeded,
+    }
+    assert hit_bin
+
+    // Exceeding MAX_DEPTH with nested blocks fails
+    let deep_blk: str = "${std.text.repeat("b {\n", 140u64)}x = 1\n${std.text.repeat("}\n", 140u64)}"
+    let hit_blk: bool = try {
+        let _ = parse_body(deep_blk)?
+        false
+    } catch {
+        ParseError { kind, .. } => kind is .DepthLimitExceeded,
+    }
+    assert hit_blk
+
+    // Many sibling nested expressions under MAX_DEPTH must succeed (depth properly restored!)
+    let item: str = "${std.text.repeat("[", 40u64)}1${std.text.repeat("]", 40u64)}"
+    let siblings: str = "[$item, $item, $item, $item]"
+    let parsed_sib: Expr = parse_expr(siblings)?
+    assert parsed_sib is .Tuple { .. }
+}
+
+test "parse realistic terraform configuration small.tf and dynamic blocks" {
+    let tf: str = "variable \"cluster_name\" {\n  type        = string\n  default     = \"prod-eks\"\n  description = \"EKS cluster name\"\n}\n\nlocals {\n  is_t_instance = replace(var.instance_type, \"t3\", \"1\") == \"1\" ? true : false\n  tags          = merge({ Name = var.cluster_name }, var.extra_tags)\n}\n\nresource \"aws_eks_cluster\" \"this\" {\n  count = var.create_eks ? 1 : 0\n\n  name                      = var.cluster_name\n  enabled_cluster_log_types = var.cluster_enabled_log_types\n  role_arn                  = local.cluster_iam_role_arn\n  version                   = var.cluster_version\n\n  vpc_config {\n    security_group_ids = compact([local.cluster_security_group_id])\n    subnet_ids         = var.subnets\n  }\n\n  dynamic \"encryption_config\" {\n    for_each = toset(var.cluster_encryption_config)\n\n    content {\n      provider {\n        key_arn = encryption_config.value[\"provider_key_arn\"]\n      }\n      resources = encryption_config.value[\"resources\"]\n    }\n  }\n\n  tags = merge(\n    var.tags,\n    var.cluster_tags,\n  )\n\n  depends_on = [\n    aws_cloudwatch_log_group.this\n  ]\n\n  lifecycle {\n    create_before_destroy = true\n  }\n}\n\noutput \"cluster_endpoint\" {\n  value = try(aws_eks_cluster.this[0].endpoint, null)\n}\n"
+
+    let body: Body = parse_body(tf)?
+    assert body.items.len() == 4u64
+    match body.items[2u64] {
+        .Block(b) => {
+            assert b.block_type == "resource"
+            assert b.labels.len() == 2u64
+            assert b.body.items.len() == 10u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parse realistic terraform medium.tf patterns with nested dynamic and for_each" {
+    let tf: str = "data \"aws_partition\" \"current\" {}\n\nlocals {\n  create             = var.create && var.enabled\n  is_t_instance_type = replace(var.instance_type, \"t3\", \"1\") == \"1\" ? true : false\n  iam_role_name      = try(coalesce(var.iam_role_name, var.name), \"\")\n}\n\nresource \"aws_instance\" \"this\" {\n  count = local.create && !var.create_spot_instance ? 1 : 0\n\n  ami           = try(coalesce(var.ami, data.aws_ssm_parameter.this[0].value), null)\n  instance_type = var.instance_type\n\n  dynamic \"capacity_reservation_specification\" {\n    for_each = length(var.capacity_reservation_specification) > 0 ? [var.capacity_reservation_specification] : []\n    content {\n      capacity_reservation_preference = try(capacity_reservation_specification.value.capacity_reservation_preference, null)\n\n      dynamic \"capacity_reservation_target\" {\n        for_each = try([capacity_reservation_specification.value.capacity_reservation_target], [])\n        content {\n          capacity_reservation_id = try(capacity_reservation_target.value.capacity_reservation_id, null)\n        }\n      }\n    }\n  }\n\n  timeouts {\n    create = lookup(var.timeouts, \"create\", null)\n    update = lookup(var.timeouts, \"update\", null)\n    delete = lookup(var.timeouts, \"delete\", null)\n  }\n\n  tags = merge({ \"Name\" = var.name }, var.tags)\n}\n\nresource \"aws_iam_role_policy_attachment\" \"this\" {\n  for_each = { for k, v in var.iam_role_policies : k => v if var.create && var.create_iam_instance_profile }\n\n  policy_arn = each.value\n  role       = aws_iam_role.this[0].name\n}\n"
+
+    let body: Body = parse_body(tf)?
+    assert body.items.len() == 4u64
+    let formatted: str = format_body(body)
+    let reparsed: Body = parse_body(formatted)?
+    assert body_eq_ast(body, reparsed)
+    assert format_body(reparsed) == formatted
+}
